@@ -1,3 +1,25 @@
+# SDS Risk Analysis Pipeline
+
+## Current manuscript revision (REV1)
+
+**Beyond Symptoms: Context-dependent yield responses to fluopyram and pydiflumetofen in soybean sudden death syndrome**
+
+The [PHYTO-09-26-0311-R revision directory](revisions/PHYTO-09-26-0311-R/) is the authoritative source for the revised manuscript analysis. Field experiments encompassed 52 locations, 107 geographic site-years and 136 experiments across 11 U.S. states and Ontario, Canada (2020–2024). The expanded yield analysis includes 102 geographic site-years.
+
+- [Reproduction instructions](revisions/PHYTO-09-26-0311-R/README.md)
+- [Revision changelog](revisions/PHYTO-09-26-0311-R/revision_changelog.md)
+- [Manuscript table and figure registry](revisions/PHYTO-09-26-0311-R/output_registry.md)
+
+REV1 harmonizes molecular normalization, fits outcome-specific hierarchical models, evaluates treatment contrasts and internal validation, assesses extraction reproducibility, and regenerates the manuscript figures. The candidate pathogen-abundance window is exploratory and requires independent validation before use as an action threshold.
+
+Raw plot-level data, laboratory reaction records, model checkpoints and generated restricted datasets are not included in the REV1 code directory. Data access follows the manuscript's data-availability statement.
+
+---
+
+## Historical initial-submission workflow
+
+The following original README is retained for provenance. Its title, analyses and population descriptions reflect the initial submission, not REV1.
+
 [README_sds_risk_pipeline.md](https://github.com/user-attachments/files/27417294/README_sds_risk_pipeline.md)
 
 # SDS Risk Analysis Pipeline

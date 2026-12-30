@@ -1,0 +1,299 @@
+```{r figure-s1-pca-rev1, fig.width=9.2, fig.height=11.1, dpi=300}
+# Figure S1: common-population PCA, raw and log pathogen measurements.
+# Use the frozen normalized plot-level dataset or final-check PCA population.
+# This chunk does not alter any inferential model or replace earlier PCA tables.
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(readr)
+library(FactoMineR)
+library(patchwork)
+
+s1_vars <- c("soil_ph", "ratio_fvfg_dnang", "scn_count_rep",
+             "rdx", "fdx", "yield_kgha")
+s1_names <- c("Soil pH", "Fv DNA", "SCN", "RDX", "FDX", "Yield")
+
+# Reuse the final-check population if loaded; otherwise reconstruct it
+# directly from the normalized, frozen dataset (NOT the original CSV).
+if (exists("fc_pca_dat")) {
+  dat_s1 <- fc_pca_dat
+} else {
+  s1_csv <- file.path(Sys.getenv("SDS_PROJECT_ROOT", unset = getwd()), "outputs",
+                     "revision_1_normalization_corrected", "tables",
+                     "curated_plot_data_normalized.csv")
+  if (exists("fc_csv")) s1_csv <- fc_csv
+  stopifnot(file.exists(s1_csv))
+  dat_s1 <- read_csv(s1_csv, show_col_types = FALSE,
+                     na = c("", "NA", "NaN", ".")) %>%
+    mutate(siteyear = factor(paste(location, year, sep = "_"))) %>%
+    filter(if_all(all_of(s1_vars), is.finite),
+           yield_kgha > 0, product %in% c("Base", "ILEVO", "Saltro"),
+           sds_tol %in% c("r", "s"),
+           ratio_fvfg_dnang >= 0, scn_count_rep >= 0)
+}
+
+stopifnot(nrow(dat_s1) == 870L,
+          n_distinct(dat_s1$siteyear) == 29L,
+          all(complete.cases(dat_s1[, s1_vars])),
+          all(dat_s1$ratio_fvfg_dnang >= 0),
+          all(dat_s1$scn_count_rep >= 0),
+          all(dat_s1$rdx >= 0), all(dat_s1$fdx >= 0),
+          all(dat_s1$product %in% c("Base", "ILEVO", "Saltro")))
+
+# Identical rows and unit-variance scaling in both analyses.
+s1_raw <- as.data.frame(select(dat_s1, all_of(s1_vars)))
+names(s1_raw) <- s1_names
+s1_log <- s1_raw
+s1_log[["Fv DNA"]] <- log10(s1_log[["Fv DNA"]] + 0.001)
+s1_log[["SCN"]] <- log10(s1_log[["SCN"]] + 1)
+
+s1_fits <- list(
+  Raw = FactoMineR::PCA(s1_raw, scale.unit = TRUE, ncp = 6, graph = FALSE),
+  Log = FactoMineR::PCA(s1_log, scale.unit = TRUE, ncp = 6, graph = FALSE)
+)
+
+# Orient axes to reproduce the frozen final-check results.
+# PCA signs are arbitrary: first fix raw PCs to positive anchor
+# coordinates, then align log PCs to raw PCs by their coordinate dot product.
+s1_anchor <- c("Soil pH", "Fv DNA", "SCN", "Fv DNA", "FDX", "FDX")
+s1_raw_sign <- rep(1, 6)
+for (i in seq_along(s1_anchor)) {
+  s1_raw_sign[i] <- sign(s1_fits$Raw$var$coord[s1_anchor[i], i])
+}
+stopifnot(all(s1_raw_sign != 0))
+
+s1_coord_raw <- sweep(s1_fits$Raw$var$coord, 2, s1_raw_sign, "*")
+s1_log_sign <- sign(colSums(s1_coord_raw * s1_fits$Log$var$coord))
+s1_log_sign[s1_log_sign == 0] <- 1
+s1_sign <- list(Raw = s1_raw_sign, Log = s1_log_sign)
+s1_coords <- lapply(names(s1_fits), function(nm) {
+  sweep(s1_fits[[nm]]$var$coord, 2, s1_sign[[nm]], "*")
+})
+names(s1_coords) <- names(s1_fits)
+
+s1_eig <- bind_rows(lapply(names(s1_fits), function(nm) {
+  e <- s1_fits[[nm]]$eig
+  tibble(analysis = nm, PC = seq_len(nrow(e)),
+         eigenvalue = e[, 1], percent_variance = e[, 2],
+         cumulative_percent = e[, 3])
+}))
+# Frozen eigenvalues and key coordinates: guard against a different dataset.
+stopifnot(max(abs(s1_fits$Raw$eig[1:4, 1] -
+                    c(1.83464274, 1.41087722, 0.99404662, 0.69442975))) < 1e-7,
+          max(abs(s1_fits$Log$eig[1:4, 1] -
+                    c(2.07630334, 1.31978793, 0.92978068, 0.70088849))) < 1e-7,
+          abs(s1_coord_raw["Fv DNA", 1] - (-0.396613745)) < 1e-6,
+          abs(s1_coords$Log["Fv DNA", 1] - 0.47599989) < 1e-6)
+
+s1_pct <- function(x) paste0(formatC(x, digits = 2, format = "fg"), "%")
+s1_scores <- sweep(s1_fits$Raw$ind$coord, 2, s1_raw_sign, "*")
+dat_s1 <- dat_s1 %>%
+  mutate(PC1 = s1_scores[, 1], PC2 = s1_scores[, 2],
+    fdx_class = factor(case_when(
+      fdx == 0 ~ "0", fdx < 10 ~ "0 < FDX < 10", TRUE ~ "FDX ≥ 10"),
+      levels = c("0", "0 < FDX < 10", "FDX ≥ 10")),
+    scn_class = factor(case_when(
+      scn_count_rep == 0 ~ "0", scn_count_rep < 2000 ~ "0 < SCN < 2,000",
+      TRUE ~ "SCN ≥ 2,000"),
+      levels = c("0", "0 < SCN < 2,000", "SCN ≥ 2,000")),
+    trt_class = factor(as.character(product),
+                      levels = c("Base", "ILEVO", "Saltro"),
+                      labels = c("CB", "CB + fluopyram", "CB + pydiflumetofen")),
+    fv_class = factor(case_when(
+      ratio_fvfg_dnang == 0 ~ "0", ratio_fvfg_dnang < 1 ~ "0-1",
+      ratio_fvfg_dnang < 3 ~ "1-3", ratio_fvfg_dnang < 5 ~ "3-5",
+      TRUE ~ "≥5"),
+      levels = c("0", "0-1", "1-3", "3-5", "≥5")))
+stopifnot(all(complete.cases(dat_s1[, c("fdx_class", "scn_class",
+                                       "trt_class", "fv_class")])))
+
+# Same arrow multiplier and coordinate aspect ratio in all four biplots.
+# The vectors are variable-component correlations, NOT contributions.
+s1_arrows <- tibble(
+  variable = rownames(s1_coord_raw),
+  x = 3.9 * s1_coord_raw[, 1], y = 3.9 * s1_coord_raw[, 2],
+  dx = c(0.12, -0.14, 0.10, 0.64, -0.10, 0.06),
+  dy = c(0.12, 0.19, -0.16, -0.15, 0.37, -0.20),
+  hj = c(0, 1, 0, 0, 1, 0)) %>%
+  mutate(label_x = x + dx, label_y = y + dy)
+
+# Normal-data dispersion ellipses: mean + sqrt(chi-square_2(.95))
+# times the covariance ellipse. No division by sqrt(n), so these
+# are not confidence intervals for the group mean.
+s1_ellipse <- function(d) {
+  xy <- as.matrix(d[, c("PC1", "PC2")])
+  stopifnot(nrow(xy) >= 5L, det(cov(xy)) > 1e-10)
+  t <- seq(0, 2 * pi, length.out = 181)
+  unit_circle <- cbind(cos(t), sin(t))
+  e <- sweep(sqrt(qchisq(0.95, df = 2)) * unit_circle %*% chol(cov(xy)),
+             2, colMeans(xy), "+")
+  tibble(PC1 = e[, 1], PC2 = e[, 2])
+}
+
+s1_ellipse_data <- function(d, group_var) {
+  d %>% mutate(group = .data[[group_var]]) %>%
+    group_by(group) %>% group_modify(~ s1_ellipse(.x)) %>% ungroup()
+}
+
+# Retain a common axis extent without silently clipping data or ellipses.
+s1_group_vars <- c("fdx_class", "scn_class", "trt_class", "fv_class")
+s1_ellipses <- setNames(lapply(s1_group_vars, function(g)
+  s1_ellipse_data(dat_s1, g)), s1_group_vars)
+s1_xy <- bind_rows(select(dat_s1, PC1, PC2),
+                  bind_rows(s1_ellipses) %>% select(PC1, PC2))
+s1_xlim <- c(min(-6, min(s1_xy$PC1) - 0.1), max(6, max(s1_xy$PC1) + 0.1))
+s1_ylim <- c(min(-4.2, min(s1_xy$PC2) - 0.1), max(6, max(s1_xy$PC2) + 0.1))
+
+s1_theme <- theme_bw(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5, size = 11,
+                              margin = margin(b = 7)),
+    plot.tag = element_text(face = "bold", size = 14),
+    axis.title = element_text(face = "bold", size = 10),
+    axis.text = element_text(colour = "black", size = 9),
+    panel.grid.major = element_line(colour = "#E9E9E9", linewidth = 0.25),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(colour = "#BFBFBF", fill = NA, linewidth = .45),
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    legend.key.width = grid::unit(0.35, "cm"),
+    legend.key.height = grid::unit(0.28, "cm"),
+    legend.background = element_rect(fill = "white", colour = NA),
+    legend.key = element_rect(fill = "white", colour = NA),
+    legend.spacing.x = grid::unit(0.10, "cm"),
+    legend.box.margin = margin(t = 2, b = 5),
+    plot.background = element_rect(fill = "white", colour = NA),
+    plot.margin = margin(6, 6, 5, 6)
+  )
+
+s1_biplot <- function(group_var, title, tag, cols) {
+  pdat <- dat_s1 %>% mutate(group = .data[[group_var]])
+  ell <- s1_ellipses[[group_var]]
+
+  ggplot(pdat, aes(PC1, PC2, colour = group)) +
+    geom_hline(yintercept = 0, colour = "grey55",
+               linetype = "dashed", linewidth = .35) +
+    geom_vline(xintercept = 0, colour = "grey55",
+               linetype = "dashed", linewidth = .35) +
+    geom_point(alpha = .35, size = 1.05) +
+    geom_path(data = ell, aes(group = group), linewidth = .55) +
+    geom_segment(data = s1_arrows,
+      aes(x = 0, y = 0, xend = x, yend = y), inherit.aes = FALSE,
+      colour = "#222222", linewidth = .5,
+      arrow = grid::arrow(type = "closed", length = grid::unit(1.9, "mm"))) +
+    geom_label(data = s1_arrows,
+      aes(x = label_x, y = label_y, label = variable, hjust = hj),
+      inherit.aes = FALSE, size = 2.7, colour = "black",
+      fill = scales::alpha("white", .8), linewidth = 0,
+      label.padding = grid::unit(.05, "lines")) +
+    scale_colour_manual(values = setNames(cols, levels(pdat$group)), drop = FALSE,
+      guide = guide_legend(nrow = 1, override.aes = list(alpha = 1, size = 2))) +
+    scale_x_continuous(breaks = seq(-6, 6, 2)) +
+    scale_y_continuous(breaks = seq(-4, 6, 2)) +
+    coord_equal(xlim = s1_xlim, ylim = s1_ylim, expand = FALSE) +
+    labs(title = title, tag = tag,
+         x = paste0("PC1 (", s1_pct(s1_fits$Raw$eig[1, 2]), ")"),
+         y = paste0("PC2 (", s1_pct(s1_fits$Raw$eig[2, 2]), ")")) +
+    s1_theme
+}
+
+p_s1a <- s1_biplot("fdx_class", "FDX class", "A",
+                   c("#808080", "#2F7B52", "#AF4148"))
+p_s1b <- s1_biplot("scn_class", "SCN density class", "B",
+                   c("#808080", "#2F7B52", "#AF4148"))
+p_s1c <- s1_biplot("trt_class", "Seed treatment", "C",
+                   c("#777777", "#2F7B52", "#265D9B"))
+p_s1d <- s1_biplot("fv_class", "Fv DNA abundance class", "D",
+                   c("#777777", "#79A1BE", "#2F7B52", "#C28A32", "#AF4148"))
+
+# Panel E: actual variable-PC correlations, on a common [-1, 1] scale.
+# Report the first four coordinates for all six variables, for both PCAs.
+s1_cor_long <- bind_rows(lapply(names(s1_coords), function(nm) {
+  cc <- s1_coords[[nm]]
+  tibble(analysis = nm,
+         variable = rep(rownames(cc), times = ncol(cc)),
+         PC = rep(seq_len(ncol(cc)), each = nrow(cc)),
+         coordinate = as.vector(cc))
+})) %>% left_join(s1_eig, by = c("analysis", "PC"))
+
+s1_matrix <- s1_cor_long %>%
+  filter(PC <= 4) %>%
+  mutate(analysis = factor(analysis, levels = c("Raw", "Log"),
+                           labels = c("Untransformed pathogen abundance",
+                                      "Log-transformed pathogen abundance")),
+         variable = factor(variable, levels = rev(s1_names)),
+         pc_key = paste(analysis, PC, sep = "_"),
+         pc_label = paste0("PC", PC, "\n(", s1_pct(percent_variance), ")"),
+         pc_key = factor(pc_key, levels = unique(pc_key)),
+         label = if_else(abs(coordinate) < .005, "0.00",
+                         sprintf("%.2f", coordinate)),
+         text_colour = if_else(abs(coordinate) > .61, "white", "black"))
+
+s1_pc_labels <- setNames(as.character(s1_matrix$pc_label),
+                         as.character(s1_matrix$pc_key))
+
+p_s1e <- ggplot(s1_matrix, aes(pc_key, variable, fill = coordinate)) +
+  geom_tile(colour = "white", linewidth = .8) +
+  geom_text(aes(label = label, colour = text_colour), size = 3.25,
+            show.legend = FALSE) +
+  scale_colour_identity() +
+  scale_fill_gradient2(low = "#A72D3C", mid = "white", high = "#23598A",
+                       midpoint = 0, limits = c(-1, 1),
+                       breaks = c(-1, -.5, 0, .5, 1),
+                       name = "Variable-PC correlation",
+                       guide = guide_colourbar(
+                         title.position = "bottom", title.hjust = .5,
+                         barwidth = grid::unit(10, "cm"),
+                         barheight = grid::unit(.35, "cm"))) +
+  scale_x_discrete(position = "top", labels = s1_pc_labels) +
+  scale_y_discrete(expand = expansion(add = 0)) +
+  facet_grid(. ~ analysis, scales = "free_x", space = "free_x") +
+  labs(x = NULL, y = NULL, tag = "E") +
+  theme_bw(base_size = 10) +
+  theme(
+    plot.tag = element_text(face = "bold", size = 14),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", size = 10),
+    axis.ticks = element_blank(),
+    axis.text = element_text(colour = "black", size = 9),
+    axis.text.x.top = element_text(margin = margin(b = 4)),
+    panel.grid = element_blank(), panel.border = element_blank(),
+    panel.spacing.x = grid::unit(.60, "cm"),
+    legend.position = "bottom",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 9),
+    legend.key = element_rect(fill = "white", colour = NA),
+    legend.background = element_rect(fill = "white", colour = NA),
+    plot.background = element_rect(fill = "white", colour = NA),
+    plot.margin = margin(9, 10, 5, 10)
+  )
+
+p_fig_s1 <- wrap_plots(
+  wrap_plots(p_s1a, p_s1b, nrow = 1),
+  wrap_plots(p_s1c, p_s1d, nrow = 1),
+  p_s1e, ncol = 1, heights = c(1, 1, .72)
+)
+print(p_fig_s1)
+
+# Figure outputs go beside Figures 1-5. The CSVs retain full precision.
+if (!exists("fig_dir")) {
+  fig_dir <- file.path(Sys.getenv("SDS_PROJECT_ROOT", unset = getwd()), "outputs",
+                       "revision_1_normalization_corrected", "figures")
+}
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+ggsave(file.path(fig_dir, "Figure_S1_REV1.png"), p_fig_s1,
+       width = 9.2, height = 11.1, dpi = 600, bg = "white")
+ggsave(file.path(fig_dir, "Figure_S1_REV1.pdf"), p_fig_s1,
+       width = 9.2, height = 11.1, device = cairo_pdf, bg = "white")
+write_csv(s1_cor_long, file.path(fig_dir, "Figure_S1_PCA_coordinates.csv"))
+write_csv(s1_eig, file.path(fig_dir, "Figure_S1_PCA_eigenvalues.csv"))
+
+s1_population_audit <- tibble(n_plots = nrow(dat_s1),
+                              n_siteyears = n_distinct(dat_s1$siteyear),
+                              n_years = n_distinct(dat_s1$year))
+print(s1_population_audit)
+print(s1_eig %>% filter(PC <= 4), n = Inf, width = Inf)
+```

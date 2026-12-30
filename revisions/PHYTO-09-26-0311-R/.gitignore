@@ -1,0 +1,27 @@
+# Local data, generated results, and RStudio session state are not source code.
+data/
+qPCR/
+outputs/
+private/
+.Rproj.user/
+.Rhistory*
+.RData*
+.Ruserdata
+*.RData
+*.rda
+*.rds
+*.Rout
+*.html
+*_files/
+*_cache/
+.Renviron
+.Renviron.*
+.DS_Store
+Thumbs.db
+# Do not accidentally stage identifiable research data from this revision directory.
+full2020_2024.csv
+map.csv
+full????qPCRdata_noctrls.csv
+20250312_rh1033-rh1048.csv
+202250314_rh1053-rh1069.csv
+Quant-it_20250327_*.xlsx

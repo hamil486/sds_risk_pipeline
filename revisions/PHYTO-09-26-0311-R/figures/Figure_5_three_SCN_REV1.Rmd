@@ -1,0 +1,326 @@
+```{r figure-5-supported-gam-slices, fig.width=8.8, fig.height=9.3, dpi=300}
+# Figure 5: use the restored REV1 checkpoint. No GAM refitting.
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(readr)
+library(ggtext)
+
+stopifnot(
+  exists("m_yield_continuous_block_4b"),
+  exists("df_continuous_block_4b"),
+  inherits(m_yield_continuous_block_4b, "gam"),
+  nobs(m_yield_continuous_block_4b) == 2609L,
+  nrow(df_continuous_block_4b) == 2609L,
+  packageVersion("ggplot2") >= "3.5.0",
+  exists("fig_dir"),
+  exists("table_dir")
+)
+
+fit_fig5 <- m_yield_continuous_block_4b
+dat_fig5 <- df_continuous_block_4b
+mf_fig5 <- model.frame(fit_fig5)
+stopifnot(
+  all(as.character(dat_fig5$product) == as.character(mf_fig5$product)),
+  all(as.character(dat_fig5$sds_tol) == as.character(mf_fig5$sds_tol)),
+  isTRUE(all.equal(dat_fig5$log10_fv, mf_fig5$log10_fv,
+                   check.attributes = FALSE)),
+  isTRUE(all.equal(dat_fig5$log10_scn, mf_fig5$log10_scn,
+                   check.attributes = FALSE))
+)
+
+# Reproduce the matched-profile support rule used for the frozen gradient.
+# Match CB and each SDHI within a block and SDS resistance class.
+support_fig5 <- dat_fig5 %>%
+  group_by(siteyear, exp_siteyear, rep, sds_tol,
+           ratio_fvfg_dnang, scn_count_rep, log10_fv, log10_scn) %>%
+  summarise(Base = any(product == "Base"),
+            ILEVO = any(product == "ILEVO"),
+            Saltro = any(product == "Saltro"),
+            .groups = "drop") %>%
+  filter(Base) %>%
+  pivot_longer(c(ILEVO, Saltro), names_to = "treatment",
+               values_to = "paired") %>%
+  filter(paired) %>%
+  mutate(
+    sds_tol = as.character(sds_tol),
+    scn_class = factor(case_when(
+      scn_count_rep == 0 ~ "None",
+      scn_count_rep < 2000 ~ "Low",
+      TRUE ~ "High"
+    ), levels = c("None", "Low", "High"))
+  )
+
+stopifnot(nrow(distinct(support_fig5, treatment, sds_tol,
+                       ratio_fvfg_dnang, scn_count_rep)) == 1625L)
+
+# Positive Fv values only for continuous curves. Derive the reference
+# SCN densities using distinct replicate-level composite samples.
+support_pos_fig5 <- filter(support_fig5, ratio_fvfg_dnang > 0)
+
+scn_refs_fig5 <- support_pos_fig5 %>%
+  distinct(scn_class, siteyear, exp_siteyear, rep, scn_count_rep) %>%
+  group_by(scn_class) %>%
+  summarise(scn_ref = median(scn_count_rep),
+            n_composites = n(),
+            .groups = "drop") %>%
+  arrange(scn_class)
+
+print(scn_refs_fig5)
+stopifnot(identical(as.numeric(scn_refs_fig5$scn_ref),
+                    c(0, 500, 4150)))
+
+# 200 log-scale Fv grid values per class, spanning its observed range.
+# Each treatment × resistance combination must have >= 3 local
+# supporting site-years within the SAME SCN class.
+grid_fig5 <- bind_rows(lapply(seq_len(nrow(scn_refs_fig5)), function(i) {
+  cls <- scn_refs_fig5$scn_class[i]
+  ref <- scn_refs_fig5$scn_ref[i]
+  s <- filter(support_pos_fig5, scn_class == cls)
+  g <- expand_grid(
+    treatment = c("ILEVO", "Saltro"),
+    sds_tol = c("r", "s"),
+    log10_fv = seq(min(s$log10_fv), max(s$log10_fv), length.out = 200)
+  ) %>%
+    mutate(scn_class = cls, scn_ref = ref,
+           log10_scn = log10(ref + 1),
+           fv = 10^log10_fv - 0.001)
+
+  g$n_local_siteyears <- vapply(seq_len(nrow(g)), function(j) {
+    ix <- s$treatment == g$treatment[j] &
+      s$sds_tol == g$sds_tol[j] &
+      abs(s$log10_fv - g$log10_fv[j]) <= log10(1.5) &
+      abs(s$log10_scn - g$log10_scn[j]) <= log10(2)
+    n_distinct(s$siteyear[ix])
+  }, integer(1))
+
+  g %>%
+    group_by(treatment, sds_tol) %>%
+    arrange(log10_fv, .by_group = TRUE) %>%
+    mutate(supported = n_local_siteyears >= 3L,
+           segment = cumsum(!supported)) %>%
+    ungroup()
+}))
+
+# Retain the unsupported grid for the reproducibility record.
+grid_supported_fig5 <- filter(grid_fig5, supported)
+stopifnot(
+  nrow(grid_supported_fig5) == 1360L,
+  sum(grid_supported_fig5$scn_class == "None") == 539L,
+  sum(grid_supported_fig5$scn_class == "Low") == 415L,
+  sum(grid_supported_fig5$scn_class == "High") == 406L
+)
+
+# Construct paired lpmatrices using exactly the same random-effect IDs.
+# Their contributions cancel in the treatment-minus-CB contrasts.
+base_fig5 <- grid_supported_fig5 %>%
+  mutate(
+    product = factor("Base", levels = levels(mf_fig5$product)),
+    sds_tol = factor(sds_tol, levels = levels(mf_fig5$sds_tol)),
+    siteyear = mf_fig5$siteyear[1],
+    exp_siteyear = mf_fig5$exp_siteyear[1],
+    rep_exp_siteyear = mf_fig5$rep_exp_siteyear[1]
+  )
+
+treated_fig5 <- base_fig5 %>%
+  mutate(product = factor(treatment, levels = levels(mf_fig5$product)))
+
+L_fig5 <- predict(fit_fig5, newdata = treated_fig5, type = "lpmatrix") -
+  predict(fit_fig5, newdata = base_fig5, type = "lpmatrix")
+V_fig5 <- vcov(fit_fig5, unconditional = TRUE)
+
+pred_fig5 <- grid_supported_fig5 %>%
+  mutate(
+    yield_gain = as.numeric(L_fig5 %*% coef(fit_fig5)),
+    SE = sqrt(pmax(rowSums((L_fig5 %*% V_fig5) * L_fig5), 0)),
+    lower_CL = yield_gain - qnorm(0.975) * SE,
+    upper_CL = yield_gain + qnorm(0.975) * SE
+  )
+
+# Validate against the frozen SCN = 500 export when it is available.
+# This is a numerical audit, not an input to the plot.
+old_paths_fig5 <- c(
+  file.path(table_dir, "16_blocked_gam_supported_gradient.csv"),
+  file.path(dirname(table_dir), "final_checks", "tables",
+            "16_blocked_gam_supported_gradient.csv")
+)
+old_paths_fig5 <- old_paths_fig5[file.exists(old_paths_fig5)]
+if (length(old_paths_fig5)) {
+  old_fig5 <- read_csv(old_paths_fig5[1], show_col_types = FALSE) %>%
+    arrange(treatment, sds_tol, log10_fv)
+  new_fig5 <- pred_fig5 %>% filter(scn_class == "Low") %>%
+    arrange(treatment, sds_tol, log10_fv)
+  stopifnot(nrow(old_fig5) == nrow(new_fig5),
+            identical(as.character(old_fig5$treatment), new_fig5$treatment),
+            identical(as.character(old_fig5$sds_tol), new_fig5$sds_tol),
+            identical(as.integer(old_fig5$n_local_siteyears),
+                      as.integer(new_fig5$n_local_siteyears)))
+  for (nm in c("log10_fv", "yield_gain", "SE", "lower_CL", "upper_CL")) {
+    stopifnot(max(abs(old_fig5[[nm]] - new_fig5[[nm]])) < 1e-6)
+  }
+  message("SCN = 500 gradient agrees with the frozen export.")
+} else {
+  message("Frozen gradient CSV was not found; optional numerical audit skipped.")
+}
+
+break_even_fig5 <- 32 / 0.43
+trt_names_fig5 <- c("CB + fluopyram", "CB + pydiflumetofen")
+scn_names_fig5 <- c("SCN not detected<br>(SCN = 0)",
+                    "Low SCN density<br>(SCN = 500)",
+                    "High SCN density<br>(SCN = 4,150)")
+res_names_fig5 <- c("Partially resistant (R)", "Susceptible (S)")
+col_fig5 <- setNames(c("#2F7B52", "#265D9B"), trt_names_fig5)
+win_name_fig5 <- "Candidate decision window"
+be_name_fig5 <- "Break-even yield gain"
+
+plot_fig5 <- pred_fig5 %>%
+  mutate(
+    treatment_label = factor(treatment, c("ILEVO", "Saltro"), trt_names_fig5),
+    resistance = factor(sds_tol, c("r", "s"), res_names_fig5),
+    scn_label = factor(scn_class, c("None", "Low", "High"), scn_names_fig5)
+  ) %>%
+  group_by(scn_label, resistance, treatment_label, segment) %>%
+  mutate(segment_n = n(), curve_id = cur_group_id()) %>%
+  ungroup()
+
+stopifnot(min(plot_fig5$lower_CL) >= -350,
+          max(plot_fig5$upper_CL) <= 400)
+
+window_fig5 <- tibble(
+  scn_label = factor(scn_names_fig5[2], levels = scn_names_fig5),
+  xmin = log10(3 + 0.001), xmax = log10(5 + 0.001),
+  ymin = -Inf, ymax = Inf,
+  window = win_name_fig5
+)
+# No resistance column in window_fig5: shade both low-SCN panels.
+
+ticks_fig5 <- c(0.001, 0.01, 0.1, 1, 3, 5, 10)
+multi_fig5 <- filter(plot_fig5, segment_n > 1L)
+single_fig5 <- filter(plot_fig5, segment_n == 1L)
+
+p_fig5 <- ggplot() +
+  geom_rect(
+    data = window_fig5,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = window),
+    colour = NA
+  ) +
+  geom_hline(yintercept = 0, colour = "#555555", linewidth = 0.4) +
+  geom_ribbon(
+    data = multi_fig5,
+    aes(x = log10_fv, ymin = lower_CL, ymax = upper_CL,
+        fill = treatment_label, group = curve_id),
+    alpha = 0.19, colour = NA, show.legend = FALSE
+  ) +
+  geom_line(
+    data = multi_fig5,
+    aes(x = log10_fv, y = lower_CL, colour = treatment_label, group = curve_id),
+    linewidth = 0.25, alpha = 0.7, show.legend = FALSE
+  ) +
+  geom_line(
+    data = multi_fig5,
+    aes(x = log10_fv, y = upper_CL, colour = treatment_label, group = curve_id),
+    linewidth = 0.25, alpha = 0.7, show.legend = FALSE
+  ) +
+  geom_hline(
+    data = tibble(y = break_even_fig5, line = be_name_fig5),
+    aes(yintercept = y, linetype = line),
+    colour = "#8E252A", linewidth = 0.55
+  ) +
+  geom_line(
+    data = multi_fig5,
+    aes(x = log10_fv, y = yield_gain,
+        colour = treatment_label, group = curve_id),
+    linewidth = 0.85
+  ) +
+  geom_errorbar(
+    data = single_fig5,
+    aes(x = log10_fv, ymin = lower_CL, ymax = upper_CL, colour = treatment_label),
+    width = 0.025, linewidth = 0.45, show.legend = FALSE
+  ) +
+  geom_point(
+    data = single_fig5,
+    aes(x = log10_fv, y = yield_gain, colour = treatment_label),
+    size = 1.35, show.legend = FALSE
+  ) +
+  facet_grid(scn_label ~ resistance, axes = "all_x", axis.labels = "all_x") +
+  scale_x_continuous(breaks = log10(ticks_fig5 + 0.001),
+                     labels = c("0.001", "0.01", "0.1", "1", "3", "5", "10")) +
+  scale_y_continuous(breaks = seq(-300, 400, 100),
+                     labels = function(x) formatC(x, format = "d", big.mark = ",")) +
+  scale_colour_manual(name = NULL, values = col_fig5, breaks = trt_names_fig5) +
+  scale_fill_manual(
+    name = NULL,
+    values = c(col_fig5, setNames("#FAEEDB", win_name_fig5)),
+    breaks = win_name_fig5
+  ) +
+  scale_linetype_manual(name = NULL, values = setNames("dashed", be_name_fig5)) +
+  guides(colour = guide_legend(order = 1, nrow = 1),
+         fill = guide_legend(order = 2, nrow = 1),
+         linetype = guide_legend(order = 3, nrow = 1)) +
+  coord_cartesian(xlim = log10(c(0.00045, 15) + 0.001),
+                  ylim = c(-350, 400), expand = FALSE) +
+  labs(
+    x = expression(bolditalic("Fusarium virguliforme") ~
+        bold("DNA abundance (fg ng")^bold("-1") * bold(" total eDNA)")),
+    y = expression(bold("Yield difference relative to CB (kg ha")^bold("-1") * bold(")")),
+    caption = paste0(
+      "Bands and isolated error bars: pointwise 95% confidence intervals. ",
+      "Gaps: fewer than three local supporting site-years.<br>",
+      "SCN density in eggs + J2 per 100 cm<sup>3</sup> soil; ",
+      "positive Fv values only (log-scaled axis; original-unit ticks)."
+    )
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    text = element_text(colour = "black"),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line(colour = "#E4E4E4", linewidth = 0.25),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(colour = "#BFBFBF", fill = NA, linewidth = 0.45),
+    panel.spacing.x = grid::unit(0.36, "cm"),
+    panel.spacing.y = grid::unit(0.5, "cm"),
+    strip.background = element_blank(),
+    strip.text.x = element_text(face = "bold", size = 11),
+    strip.text.y.right = ggtext::element_markdown(angle = -90, face = "bold", size = 10.5),
+    axis.ticks = element_blank(),
+    axis.text = element_text(colour = "black", size = 9),
+    axis.title.x = element_text(face = "bold", size = 11, margin = margin(t = 9)),
+    axis.title.y = element_text(face = "bold", size = 11, margin = margin(r = 10)),
+    legend.position = "bottom",
+    legend.direction = "horizontal",
+    legend.box = "horizontal",
+    legend.box.just = "center",
+    legend.justification = "center",
+    legend.key = element_rect(fill = "white", colour = NA),
+    legend.background = element_rect(fill = "white", colour = NA),
+    legend.box.background = element_rect(fill = "white", colour = NA),
+    legend.key.width = grid::unit(0.6, "cm"),
+    legend.spacing.x = grid::unit(0.10, "cm"),
+    legend.margin = margin(0, 0, 0, 0),
+    legend.text = element_text(size = 8.5),
+    plot.caption = ggtext::element_markdown(size = 8.5, hjust = 0.5, lineheight = 1.15),
+    plot.margin = margin(8, 12, 8, 10)
+  )
+
+print(p_fig5)
+
+# Audit and export. Unsupported predictions are never displayed.
+audit_fig5 <- pred_fig5 %>%
+  group_by(scn_class, scn_ref, treatment, sds_tol) %>%
+  summarise(n_grid_points = n(),
+            min_fv = min(fv), max_fv = max(fv),
+            n_positive_CL = sum(lower_CL > 0),
+            n_profitable_CL = sum(lower_CL > break_even_fig5),
+            .groups = "drop")
+print(audit_fig5, n = Inf, width = Inf)
+
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+write_csv(grid_fig5, file.path(fig_dir, "Figure_5_grid_support.csv"))
+write_csv(pred_fig5, file.path(fig_dir, "Figure_5_supported_contrasts.csv"))
+write_csv(audit_fig5, file.path(fig_dir, "Figure_5_gradient_audit.csv"))
+ggsave(file.path(fig_dir, "Figure_5_REV1.png"), p_fig5,
+       width = 8.8, height = 9.3, units = "in", dpi = 600, bg = "white")
+ggsave(file.path(fig_dir, "Figure_5_REV1.pdf"), p_fig5,
+       width = 8.8, height = 9.3, units = "in",
+       device = grDevices::cairo_pdf, bg = "white")
+```

@@ -1,0 +1,3738 @@
+---
+title: "SDS Risk Pipeline — Phytopathology Major Revision"
+subtitle: "Rebuilt pipeline with harmonized molecular normalization"
+author: "Ryan Hamilton"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+  word_document:
+    toc: true
+    toc_depth: 3
+---
+
+This is a new execution version of REV1, not a continuation of the saved workspace. Run from a fresh R session using the original, unmodified source CSV. Previous revision outputs are retained separately. The candidate 3–5 fg/ng, positive SCN <2,000 window is fixed for reassessment; it is exploratory rather than a validated threshold. No earlier fitted object is loaded.
+
+# Setup and provenance
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+                      error = FALSE, cache = FALSE)
+options(scipen = 999)
+set.seed(20261222)
+# Set SDS_PROJECT_ROOT / SDS_SOURCE_DIR if these default paths differ.
+project_root <- Sys.getenv("SDS_PROJECT_ROOT", unset = getwd())
+if (!dir.exists(project_root)) project_root <- getwd()
+source_candidates <- unique(c(
+  Sys.getenv("SDS_SOURCE_DIR", unset = ""), file.path(project_root, "data"),
+  project_root, getwd()))
+source_candidates <- source_candidates[nzchar(source_candidates)]
+source_hits <- source_candidates[file.exists(file.path(source_candidates, "full2020_2024.csv"))]
+if (!length(source_hits)) stop("Cannot locate full2020_2024.csv. Set SDS_SOURCE_DIR to the original source-data directory.")
+source_data_dir <- source_hits[1]
+data_path <- file.path(source_data_dir, "full2020_2024.csv")
+map_path <- file.path(source_data_dir, "map.csv") # optional; not used by fitted models
+output_root <- file.path(project_root, "outputs", "revision_1_normalization_corrected")
+fig_dir <- file.path(output_root, "figures")
+table_dir <- file.path(output_root, "tables")
+cache_dir <- file.path(output_root, "cache")
+for (d in c(fig_dir, table_dir, cache_dir)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+cat("Source:", data_path, "\nOutputs:", output_root, "\n")
+export_plot <- function(plot, filename, width, height, dpi = 600, ...) {
+  ggplot2::ggsave(file.path(fig_dir, filename), plot = plot,
+                  width = width, height = height, dpi = dpi, ...)
+}
+export_table <- function(x, filename) readr::write_csv(x, file.path(table_dir, filename))
+
+# Economic assumptions shared by categorical and continuous analyses
+soybean_price <- 0.43
+treatment_cost <- 32
+break_even_3x <- treatment_cost / soybean_price
+```
+
+```{r packages, include=FALSE}
+req_pkgs <- c("tidyverse", "janitor", "lme4", "lmerTest", "emmeans", "mgcv")
+missing_pkgs <- req_pkgs[!vapply(req_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs)) stop("Install required R packages: ", paste(missing_pkgs, collapse = ", "))
+invisible(lapply(req_pkgs, library, character.only = TRUE))
+# Satterthwaite for inferential LMM contrasts; LOYO predictions explicitly use asymptotic df.
+emmeans::emm_options(lmer.df = "satterthwaite")
+```
+
+# Source curation and normalization
+
+The source file is never overwritten. The source record count and curated population are audited against the already verified December 22 dataset.
+
+```{r import-and-filter}
+df_source <- readr::read_csv(data_path, na = c("", "NA", "."), show_col_types = FALSE) %>%
+  janitor::clean_names() %>% dplyr::mutate(source_row_id = dplyr::row_number())
+required_cols <- c("sn", "state", "location", "mean_sq_fg", "total_dna_ng",
+  "ratio_fvfg_dnang", "year", "exp", "rep", "cultivar", "sds_tol", "product",
+  "soil_ph", "scn_count_rep", "rdx", "drw", "fdx", "yield_kgha")
+# Harmonize column names following janitor::clean_names()
+names(df_source) <- dplyr::recode(
+  names(df_source),
+  "ratio_fvfg_dn_ang" = "ratio_fvfg_dnang",
+  "ratio_fvfg_dna_ng" = "ratio_fvfg_dnang",
+  "soil_p_h" = "soil_ph"
+)
+# Verify corrected names
+names(df_source)
+missing_cols <- setdiff(required_cols, names(df_source))
+if (length(missing_cols)) stop("Missing columns: ", paste(missing_cols, collapse = ", "))
+# SN is not a globally unique plot key; retain a unique source-row ID instead.
+stopifnot(!anyDuplicated(df_source$source_row_id))
+source_paths <- c(data_path, if (file.exists(map_path)) map_path)
+input_audit <- tibble::tibble(file = source_paths,
+  md5 = unname(tools::md5sum(source_paths)))
+print(input_audit)
+export_table(input_audit, "input_provenance.csv")
+
+df_raw <- df_source %>%
+  dplyr::mutate(
+    product = stringr::str_trim(product),
+    location = stringr::str_remove(location, "_[0-9]+$")
+  ) %>%
+  dplyr::filter(product %in% c("Base", "ILEVO", "Saltro"),
+                !stringr::str_detect(location, "HEADSUP"))
+stopifnot(nrow(df_raw) == 2915L)
+```
+
+```{r verified-record-corrections}
+# Record 1979: final verified cultivar identifier and susceptible tolerance.
+# Record 1993: excluded because it received Saltro + F4034/Ataplan.
+# Records 3002 and 3453: assign invalid yields to NA.
+
+stopifnot(
+  nrow(df_raw) == 2915L,
+
+  sum(df_raw$year == 2022 & df_raw$sn == 1979) == 1L,
+  sum(df_raw$year == 2022 & df_raw$sn == 1993) == 0L,
+  sum(df_raw$year == 2023 & df_raw$sn == 3002) == 1L,
+  sum(df_raw$year == 2024 & df_raw$sn == 3453) == 1L
+)
+
+df_raw <- df_raw %>%
+  dplyr::mutate(
+    cultivar = dplyr::case_when(
+      year == 2022 & sn == 1979 ~ "P22T18E",
+      TRUE ~ cultivar
+    ),
+    sds_tol = dplyr::case_when(
+      year == 2022 & sn == 1979 ~ "s",
+      TRUE ~ sds_tol
+    ),
+    yield_kgha = dplyr::case_when(
+      year == 2023 & sn == 3002 ~ NA_real_,
+      year == 2024 & sn == 3453 ~ NA_real_,
+      TRUE ~ yield_kgha
+    )
+  )
+
+# Verify corrected records
+df_raw %>%
+  dplyr::filter(sn %in% c(1979, 1993, 3002, 3453)) %>%
+  dplyr::select(
+    sn, year, location, exp, rep,
+    cultivar, sds_tol, product,
+    rdx, fdx, yield_kgha
+  ) %>%
+  print(n = Inf, width = Inf)
+```
+
+```{r final-block-reconciliation}
+# ============================================================
+# Final experimental record reconciliation
+# 2026-12-22
+# ============================================================
+
+# West Lafayette, IN, 2020, experiment 4
+# Replicate assignments reconciled using matching Fv and SCN
+# measurements and original record sequence.
+# SN 914 treatment identity verified as Saltro by author.
+
+purdue_ids <- c(914, 920, 927, 932)
+purdue_idx <- match(purdue_ids, df_raw$sn)
+
+# Rodney East, ON, 2020, experiment 4
+# Additional Saltro plots excluded because their soil
+# measurements did not correspond to the core treatment blocks.
+
+rodney_ids <- c(
+  652, 653, 660, 661,
+  668, 669, 676, 677
+)
+
+rodney_idx <- match(rodney_ids, df_raw$sn)
+
+# Verify original record identities before modification
+
+stopifnot(
+  nrow(df_raw) == 2915L,
+
+  !anyNA(purdue_idx),
+  !anyNA(rodney_idx),
+
+  all(df_raw$year[purdue_idx] == 2020),
+  all(df_raw$location[purdue_idx] == "WEST_LAFAYETTE_IN"),
+  all(as.character(df_raw$exp[purdue_idx]) == "4"),
+  all(df_raw$rep[purdue_idx] == c(4, 1, 2, 3)),
+
+  all(df_raw$product[purdue_idx] ==
+        c("ILEVO", "Saltro", "Saltro", "Saltro")),
+
+  all(df_raw$year[rodney_idx] == 2020),
+  all(df_raw$location[rodney_idx] == "RODNEY_EAST_ON"),
+  all(as.character(df_raw$exp[rodney_idx]) == "4"),
+  all(df_raw$product[rodney_idx] == "Saltro")
+)
+
+# Preserve original records for provenance
+
+purdue_before <- df_raw[purdue_idx, ]
+
+rodney_excluded <- df_raw[rodney_idx, ] %>%
+  dplyr::mutate(
+    exclusion_reason = paste(
+      "Additional Saltro plots with soil measurements",
+      "inconsistent with core experimental blocks"
+    )
+  )
+
+# Correct Purdue replicate and treatment assignments
+
+df_raw$rep[purdue_idx] <- c(1, 2, 3, 4)
+df_raw$product[purdue_idx[1]] <- "Saltro"
+
+purdue_after <- df_raw[purdue_idx, ]
+
+# Exclude additional Rodney East Saltro plots
+
+df_raw <- df_raw %>%
+  dplyr::filter(!sn %in% rodney_ids)
+
+# Verify revised population
+
+stopifnot(
+  nrow(df_raw) == 2907L,
+  !any(df_raw$sn %in% rodney_ids),
+  all(df_raw$product %in% c("Base", "ILEVO", "Saltro")),
+  df_raw$product[df_raw$sn == 914] == "Saltro"
+)
+
+# Verify pathogen measurement consistency within blocks
+
+block_consistency <- df_raw %>%
+  dplyr::group_by(state, location, year, exp, rep) %>%
+  dplyr::summarise(
+    n_fv = dplyr::n_distinct(
+      ratio_fvfg_dnang, na.rm = TRUE
+    ),
+    n_scn = dplyr::n_distinct(
+      scn_count_rep, na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  dplyr::filter(n_fv > 1 | n_scn > 1)
+
+# Verify soil pH consistency within experiments
+
+ph_consistency <- df_raw %>%
+  dplyr::group_by(state, location, year, exp) %>%
+  dplyr::summarise(
+    n_ph = dplyr::n_distinct(soil_ph, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::filter(n_ph > 1)
+
+stopifnot(
+  nrow(block_consistency) == 0L,
+  nrow(ph_consistency) == 0L
+)
+
+print(block_consistency)
+print(ph_consistency)
+
+cat(
+  "Final curated population:",
+  nrow(df_raw), "plot records.\n"
+)
+
+
+export_table(purdue_before, "purdue_records_before.csv")
+export_table(purdue_after, "purdue_records_after.csv")
+export_table(rodney_excluded, "rodney_excluded_records.csv")
+```
+
+```{r harmonize-fv-normalization}
+# Quant-iT: ng/uL throughout; both standards and unknowns used 2 uL.
+# qPCR numerator: fg/reaction in 2020–2023, fg/uL in 2024.
+# Preserve ratio-of-mean-quantities aggregation to isolate unit correction.
+# Do not substitute extraction-level mean ratios for this estimand.
+if (!"ratio_fvfg_dnang_original" %in% names(df_raw)) {
+  df_raw <- df_raw %>% dplyr::mutate(
+    ratio_fvfg_dnang_original = ratio_fvfg_dnang)
+}
+stopifnot(all(as.character(df_raw$year) %in% as.character(2020:2024)),
+          all(df_raw$mean_sq_fg >= 0, na.rm = TRUE),
+          all(df_raw$total_dna_ng > 0, na.rm = TRUE))
+df_raw <- df_raw %>% dplyr::mutate(
+  fv_sq_original_unit = if_else(year == 2024, "fg/uL", "fg/reaction"),
+  fv_sq_fg_rxn = if_else(year == 2024, 2 * mean_sq_fg, mean_sq_fg),
+  total_dsdna_ng_rxn = 2 * total_dna_ng,
+  ratio_fvfg_dnang = fv_sq_fg_rxn / total_dsdna_ng_rxn,
+  fv_normalization_factor = if_else(
+    ratio_fvfg_dnang_original > 0,
+    ratio_fvfg_dnang / ratio_fvfg_dnang_original, NA_real_))
+stopifnot(identical(is.na(df_raw$ratio_fvfg_dnang),
+                    is.na(df_raw$ratio_fvfg_dnang_original)),
+          all(is.finite(stats::na.omit(df_raw$ratio_fvfg_dnang))),
+          all(df_raw$ratio_fvfg_dnang >= 0, na.rm = TRUE))
+
+classify_fv <- function(x) dplyr::case_when(
+  is.na(x) ~ NA_character_, x == 0 ~ "0",
+  x > 0 & x < 1 ~ "0-1", x >= 1 & x < 3 ~ "1-3",
+  x >= 3 & x < 5 ~ "3-5", x >= 5 ~ ">5")
+# The legacy ">5" factor label denotes >=5 (including exact boundary).
+classify_scn <- function(x) dplyr::case_when(
+  is.na(x) ~ NA_character_, x == 0 ~ "None",
+  x > 0 & x < 2000 ~ "Low", x >= 2000 ~ "High")
+classify_fdx <- function(x) dplyr::case_when(
+  is.na(x) ~ NA_character_, x == 0 ~ "None",
+  x > 0 & x < 10 ~ "Low", x >= 10 ~ "High")
+
+fv_normalization_audit <- df_raw %>%
+  dplyr::distinct(state, year, location, exp, rep, scn_count_rep,
+    ratio_fvfg_dnang_original, ratio_fvfg_dnang, fv_normalization_factor) %>%
+  dplyr::mutate(
+    original_class = classify_fv(ratio_fvfg_dnang_original),
+    corrected_class = classify_fv(ratio_fvfg_dnang),
+    ratio_changed = abs(ratio_fvfg_dnang-ratio_fvfg_dnang_original) >
+      (1e-8 + 1e-6 * abs(ratio_fvfg_dnang_original)),
+    class_changed = original_class != corrected_class)
+stopifnot(!anyDuplicated(fv_normalization_audit[c("state","year","location","exp","rep")]))
+fv_normalization_summary <- fv_normalization_audit %>%
+  dplyr::group_by(year) %>%
+  dplyr::summarise(n_profiles = dplyr::n(),
+    n_measured = sum(!is.na(ratio_fvfg_dnang)),
+    n_ratio_changed = sum(ratio_changed, na.rm = TRUE),
+    n_class_changed = sum(class_changed, na.rm = TRUE), .groups = "drop")
+print(fv_normalization_summary, n = Inf)
+print(fv_normalization_audit %>%
+    dplyr::filter(is.finite(fv_normalization_factor)) %>%
+    dplyr::count(year, correction_factor = round(fv_normalization_factor, 3)),
+    n = Inf)
+print(table(Original = fv_normalization_audit$original_class,
+            Corrected = fv_normalization_audit$corrected_class, useNA = "ifany"))
+export_table(fv_normalization_audit, "fv_normalization_audit.csv")
+export_table(fv_normalization_summary, "fv_normalization_summary.csv")
+export_table(df_raw, "curated_plot_data_normalized.csv")
+```
+
+# Analytical populations
+
+Build every transformed predictor and risk factor from the corrected source. Preserve the original case-selection and scaling conventions for direct comparability. Legacy object names are retained only where later, already-tested code depends on them.
+
+```{r prepare-populations}
+df_all <- df_raw %>% dplyr::mutate(
+  dplyr::across(c(state, location, year, exp, rep, cultivar), as.factor),
+  product = factor(product, levels = c("Base","ILEVO","Saltro")),
+  sds_tol = factor(sds_tol, levels = c("r","s")),
+  siteyear = factor(paste(location, year, sep = "_")),
+  exp_siteyear = interaction(siteyear, exp, drop = TRUE),
+  rep_exp_siteyear = interaction(exp_siteyear, rep, drop = TRUE),
+  log10_fv = log10(ratio_fvfg_dnang + 0.001),
+  log10_scn = log10(scn_count_rep + 1),
+  log1p_fdx = log1p(fdx), log1p_rdx = log1p(rdx), log1p_drw = log1p(drw),
+  fv_level = factor(classify_fv(ratio_fvfg_dnang),
+                    levels = c("0","0-1","1-3","3-5",">5"), ordered = TRUE),
+  scn_level = factor(classify_scn(scn_count_rep),
+                     levels = c("None","Low","High"), ordered = TRUE),
+  fdx_level = factor(classify_fdx(fdx),
+                     levels = c("None","Low","High"), ordered = TRUE)
+)
+df_yield_mod <- df_all %>% dplyr::filter(
+  is.finite(yield_kgha), yield_kgha > 0,
+  is.finite(log10_fv), is.finite(log10_scn),
+  !is.na(product), !is.na(sds_tol)) %>%
+  dplyr::mutate(
+    z_log10_fv = as.numeric(scale(log10_fv)),
+    z_log10_scn = as.numeric(scale(log10_scn)),
+    z_soil_ph = as.numeric(scale(soil_ph)))
+df_decision_noph <- df_yield_mod %>% dplyr::mutate(
+  risk_class = droplevels(factor(interaction(fv_level, scn_level, drop = TRUE)))) %>%
+  dplyr::filter(!is.na(risk_class), !is.na(siteyear), !is.na(exp_siteyear))
+# df is retained solely as the name of the pH-complete categorical population.
+df <- df_decision_noph %>% dplyr::filter(is.finite(z_soil_ph))
+stopifnot(nrow(df_raw) == 2907L, nrow(df_yield_mod) == 2609L,
+          nrow(df_decision_noph) == nrow(df_yield_mod), nrow(df) == 1851L,
+          !any(df_yield_mod$sn %in% c(1993,3002,3453)),
+          as.character(df_raw$cultivar[df_raw$sn == 1979]) == "P22T18E",
+          as.character(df_raw$sds_tol[df_raw$sn == 1979]) == "s",
+          all(is.finite(df_yield_mod$log10_fv)),
+          all(is.finite(df_yield_mod$log10_scn)))
+population_audit <- function(dat, label) tibble::tibble(
+  population = label, n_records = nrow(dat),
+  n_siteyears = dplyr::n_distinct(dat$siteyear),
+  n_exp_siteyears = dplyr::n_distinct(dat$exp_siteyear),
+  n_blocks = dplyr::n_distinct(dat$rep_exp_siteyear),
+  n_years = dplyr::n_distinct(dat$year),
+  years = paste(sort(unique(as.character(dat$year))), collapse = ", "))
+population_summary <- dplyr::bind_rows(
+  population_audit(df_all, "Curated plots"),
+  population_audit(df_decision_noph, "Expanded yield"),
+  population_audit(df, "pH-complete yield"))
+print(population_summary, n = Inf, width = Inf)
+export_table(population_summary, "yield_population_summary.csv")
+focal_support <- df_decision_noph %>%
+  dplyr::filter(risk_class == "3-5.Low") %>%
+  dplyr::group_by(year, product, sds_tol) %>%
+  dplyr::summarise(n_plots = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(siteyear),
+    n_blocks = dplyr::n_distinct(rep_exp_siteyear), .groups = "drop")
+print(focal_support, n = Inf, width = Inf)
+export_table(focal_support, "candidate_window_support.csv")
+```
+
+```{r baseline-structure}
+baseline_structure <- df_raw %>%
+  summarise(
+    n_records = n(),
+    n_locations = n_distinct(state, location),
+    n_siteyears = n_distinct(state, location, year),
+    n_experimental_siteyears =
+      n_distinct(state, location, year, exp),
+    n_products = n_distinct(product),
+    n_cultivars = n_distinct(cultivar, na.rm = TRUE)
+  )
+
+print(baseline_structure)
+
+# Product allocation
+df_raw %>%
+  count(year, product) %>%
+  tidyr::pivot_wider(
+    names_from = product,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  print()
+
+# Outcome availability without imposing a shared
+# complete-case restriction
+outcome_availability <- df_raw %>%
+  summarise(
+    n_rdx = sum(!is.na(rdx)),
+    n_drw = sum(!is.na(drw)),
+    n_fdx = sum(!is.na(fdx)),
+    n_yield = sum(!is.na(yield_kgha)),
+    n_rdx_and_drw = sum(!is.na(rdx) & !is.na(drw))
+  )
+
+print(outcome_availability)
+```
+
+```{r siteyear-coverage}
+siteyear_audit <- df_raw %>%
+  group_by(state, location, year) %>%
+  summarise(
+    n_experiments = n_distinct(exp),
+    n_records = n(),
+    n_yield = sum(!is.na(yield_kgha)),
+    n_rdx = sum(!is.na(rdx)),
+    n_fdx = sum(!is.na(fdx)),
+    n_drw = sum(!is.na(drw)),
+    n_fv = sum(!is.na(ratio_fvfg_dnang)),
+    n_scn = sum(!is.na(scn_count_rep)),
+    n_ph = sum(!is.na(soil_ph)),
+    .groups = "drop"
+  ) %>%
+  arrange(year, state, location)
+
+# Annual geographic and experimental site-year counts
+annual_hierarchy <- df_raw %>%
+  group_by(year) %>%
+  summarise(
+    geographic_siteyears =
+      n_distinct(state, location),
+    experimental_siteyears =
+      n_distinct(state, location, exp),
+    n_records = n(),
+    .groups = "drop"
+  )
+
+print(annual_hierarchy)
+
+# Site-years without yield observations
+siteyear_audit %>%
+  filter(n_yield == 0) %>%
+  print(n = Inf)
+
+# Site-years without soil pH observations
+siteyear_audit %>%
+  filter(n_ph == 0) %>%
+  print(n = Inf)
+
+# Site-years containing multiple experiments
+siteyear_audit %>%
+  filter(n_experiments > 1) %>%
+  print(n = Inf)
+```
+
+# Categorical yield models
+
+Fit the pH-complete, matched no-pH and expanded populations, then evaluate blocking and the original candidate window without redefining the focal boundaries.
+
+```{r categorical-ph}
+# Fit original decision model
+# -----------------------------
+m_yield_decision <- lmer(
+  yield_kgha ~
+    product * risk_class +
+    product * sds_tol +
+    z_soil_ph +
+    (1 | siteyear) +
+    (1 | exp_siteyear),
+  data = df,
+  REML = FALSE,
+  control = lmerControl(
+    optimizer = "bobyqa",
+    optCtrl = list(maxfun = 200000)
+  ),
+  na.action = na.fail
+)
+
+# Original estimated marginal means and Tukey contrasts
+emm_decision <- emmeans(
+  m_yield_decision,
+  ~ product | risk_class * sds_tol
+)
+
+pairs_decision <- pairs(
+  emm_decision,
+  adjust = "tukey"
+)
+
+pairs_decision_df <- as.data.frame(pairs_decision) %>%
+  filter(!is.na(p.value)) %>%
+  mutate(
+    sig = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    )
+  )
+
+
+stopifnot(nobs(m_yield_decision) == nrow(df))
+```
+
+```{r categorical-matched-expanded}
+# Original model remains unchanged
+
+# Matched population: same observations as original
+df_decision_matched <- df_decision_noph %>%
+  filter(!is.na(z_soil_ph))
+stopifnot(identical(df_decision_matched$source_row_id, df$source_row_id))
+
+stopifnot(
+  nrow(df_decision_noph) > 0L,
+  nrow(df_decision_noph) <= nrow(df_yield_mod)
+)
+
+cat(
+  "Expanded no-pH population:",
+  nrow(df_decision_noph),
+  "observations\n"
+)
+
+# Same model structure, excluding the pH covariate
+formula_noph <- update(
+  formula(m_yield_decision),
+  . ~ . - z_soil_ph
+)
+
+# B: No pH, original analytical population
+m_yield_noph_matched <- update(
+  m_yield_decision,
+  formula = formula_noph,
+  data = df_decision_matched
+)
+
+# C: No pH, expanded five-year population
+m_yield_noph_expanded <- update(
+  m_yield_decision,
+  formula = formula_noph,
+  data = df_decision_noph
+)
+
+# Basic fit diagnostics
+model_3c_audit <- tibble(
+  model = c(
+    "A: Original + pH",
+    "B: Matched, no pH",
+    "C: Expanded, no pH"
+  ),
+  nobs = c(
+    nobs(m_yield_decision),
+    nobs(m_yield_noph_matched),
+    nobs(m_yield_noph_expanded)
+  ),
+  singular = c(
+    isSingular(m_yield_decision),
+    isSingular(m_yield_noph_matched),
+    isSingular(m_yield_noph_expanded)
+  ),
+  n_siteyears = c(
+    lme4::ngrps(m_yield_decision)[["siteyear"]],
+    lme4::ngrps(m_yield_noph_matched)[["siteyear"]],
+    lme4::ngrps(m_yield_noph_expanded)[["siteyear"]]
+  )
+)
+
+print(model_3c_audit, width = Inf)
+
+cat("\nFixed-effect model formulas:\n")
+print(formula(m_yield_decision))
+print(formula(m_yield_noph_matched))
+print(formula(m_yield_noph_expanded))
+
+cat("\nConvergence messages:\n")
+print(list(
+  original = m_yield_decision@optinfo$conv$lme4$messages,
+  matched = m_yield_noph_matched@optinfo$conv$lme4$messages,
+  expanded = m_yield_noph_expanded@optinfo$conv$lme4$messages
+))
+```
+
+```{r categorical-blocking}
+# -----------------------------
+# 4A. Replicate-level blocking
+# -----------------------------
+
+# Expanded five-year population
+df_block_expanded_4a <- df_decision_noph %>%
+  dplyr::mutate(
+    rep_exp_siteyear = interaction(
+      exp_siteyear, rep, drop = TRUE
+    )
+  )
+
+# Original pH-complete population
+df_block_ph_4a <- df %>%
+  dplyr::mutate(
+    rep_exp_siteyear = interaction(
+      exp_siteyear, rep, drop = TRUE
+    )
+  )
+
+stopifnot(
+  !anyNA(df_block_expanded_4a$rep_exp_siteyear),
+  !anyNA(df_block_ph_4a$rep_exp_siteyear),
+  nrow(df_block_expanded_4a) == 2609L,
+  nrow(df_block_ph_4a) == 1851L
+)
+
+# Refit original model with replicate-level blocking
+m_decision_ph_block_4a <- update(
+  m_yield_decision,
+  formula = . ~ . + (1 | rep_exp_siteyear),
+  data = df_block_ph_4a
+)
+
+# Refit expanded model with replicate-level blocking
+m_decision_expanded_block_4a <- update(
+  m_yield_noph_expanded,
+  formula = . ~ . + (1 | rep_exp_siteyear),
+  data = df_block_expanded_4a
+)
+
+models_4a <- list(
+  "A: Original + pH" = m_yield_decision,
+  "A: Original + pH + block" = m_decision_ph_block_4a,
+  "C: Expanded, no pH" = m_yield_noph_expanded,
+  "C: Expanded, no pH + block" = m_decision_expanded_block_4a
+)
+
+# Model diagnostics
+blocking_audit_4a <- dplyr::bind_rows(
+  lapply(names(models_4a), function(nm) {
+
+    fit <- models_4a[[nm]]
+
+    a <- stats::anova(
+      fit,
+      type = 3,
+      ddf = "Satterthwaite"
+    )
+
+    tibble::tibble(
+      model = nm,
+      nobs = stats::nobs(fit),
+      AIC = stats::AIC(fit),
+      singular = lme4::isSingular(fit),
+      p_product_risk = a[
+        "product:risk_class", "Pr(>F)"
+      ]
+    )
+  })
+)
+
+print(blocking_audit_4a, width = Inf)
+
+# Variance components for blocked models
+cat("\nOriginal population with blocking:\n")
+print(lme4::VarCorr(m_decision_ph_block_4a))
+
+cat("\nExpanded population with blocking:\n")
+print(lme4::VarCorr(m_decision_expanded_block_4a))
+
+extract_blocking_contrasts_4a <- function(fit, model_name) {
+
+  emm <- emmeans::emmeans(
+    fit,
+    ~ product | risk_class * sds_tol,
+    lmer.df = "satterthwaite"
+  )
+
+  as.data.frame(
+    summary(
+      pairs(emm, adjust = "tukey"),
+      infer = c(TRUE, TRUE)
+    )
+  ) %>%
+    dplyr::mutate(
+      model = model_name,
+
+      p_raw = 2 * stats::pt(
+        abs(t.ratio),
+        df = df,
+        lower.tail = FALSE
+      ),
+
+      p_holm_90 = stats::p.adjust(
+        p_raw, method = "holm"
+      )
+    ) %>%
+
+    dplyr::filter(
+      as.character(risk_class) == "3-5.Low",
+      contrast %in% c(
+        "Base - ILEVO",
+        "Base - Saltro"
+      )
+    ) %>%
+
+    dplyr::transmute(
+      model,
+      risk_class,
+      sds_tol,
+      contrast,
+      yield_gain = -estimate,
+      SE,
+      gain_lower_CL = -upper.CL,
+      gain_upper_CL = -lower.CL,
+      p_tukey = p.value,
+      p_holm_90
+    )
+}
+
+blocking_contrasts_4a <- dplyr::bind_rows(
+  lapply(names(models_4a), function(nm) {
+    extract_blocking_contrasts_4a(
+      models_4a[[nm]], nm
+    )
+  })
+)
+
+print(
+  tibble::as_tibble(blocking_contrasts_4a),
+  n = Inf,
+  width = Inf
+)
+
+
+export_table(blocking_audit_4a, "categorical_blocking_model_diagnostics.csv")
+export_table(blocking_contrasts_4a, "categorical_blocking_focal_contrasts.csv")
+```
+
+```{r categorical-risk-support}
+# No refitting; no changes to analytical objects
+
+risk_support <- df %>%
+  dplyr::group_by(fv_level, scn_level) %>%
+  dplyr::summarise(
+    n_plots = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(state, location, year),
+    n_exp_siteyears = dplyr::n_distinct(
+      state, location, year, exp
+    ),
+    n_products = dplyr::n_distinct(product),
+    n_tolerances = dplyr::n_distinct(sds_tol),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(fv_level, scn_level)
+
+print(risk_support, n = Inf, width = Inf)
+
+cat("\nFv 3-5 × low-SCN treatment support:\n")
+
+df %>%
+  dplyr::filter(
+    as.character(fv_level) == "3-5",
+    as.character(scn_level) == "Low"
+  ) %>%
+  dplyr::group_by(product, sds_tol) %>%
+  dplyr::summarise(
+    n_plots = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(state, location, year),
+    n_exp_siteyears = dplyr::n_distinct(
+      state, location, year, exp
+    ),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf, width = Inf)
+```
+
+```{r focal-treatment-overlap}
+# Read-only; no model fitting
+
+focal_env <- df %>%
+  dplyr::filter(
+    as.character(fv_level) == "3-5",
+    as.character(scn_level) == "Low"
+  ) %>%
+  dplyr::group_by(state, location, year, exp) %>%
+  dplyr::summarise(
+    n_plots = dplyr::n(),
+    n_products = dplyr::n_distinct(product),
+    products = paste(
+      sort(unique(as.character(product))),
+      collapse = ", "
+    ),
+    n_tolerances = dplyr::n_distinct(sds_tol),
+    .groups = "drop"
+  )
+
+cat("\nTreatment overlap by experimental site-year:\n")
+
+focal_env %>%
+  dplyr::count(n_products, name = "n_exp_siteyears") %>%
+  print(n = Inf)
+
+cat("\nIndividual experimental site-years:\n")
+
+focal_env %>%
+  dplyr::arrange(state, location, year, exp) %>%
+  print(n = Inf, width = Inf)
+```
+
+```{r categorical-global-and-focal}
+# No model refitting
+
+models_3d <- list(
+  "A: Original + pH" = m_yield_decision,
+  "B: Matched, no pH" = m_yield_noph_matched,
+  "C: Expanded, no pH" = m_yield_noph_expanded
+)
+
+extract_focal <- function(fit, model_name) {
+
+  emm <- emmeans(
+    fit,
+    ~ product | risk_class * sds_tol,
+    at = list(risk_class = "3-5.Low")
+  )
+
+  as.data.frame(
+    summary(
+      pairs(emm),
+      infer = c(TRUE, TRUE)
+    )
+  ) %>%
+    filter(
+      contrast == "Base - Saltro",
+      as.character(risk_class) == "3-5.Low"
+    ) %>%
+    transmute(
+      model = model_name,
+      sds_tol,
+      saltro_gain = -estimate,
+      SE,
+      gain_lower_CL = -upper.CL,
+      gain_upper_CL = -lower.CL,
+      p_tukey = p.value
+    )
+}
+
+focal_comparison_3d <- bind_rows(
+  lapply(names(models_3d), function(nm) {
+    extract_focal(models_3d[[nm]], nm)
+  })
+)
+
+cat("\nFocal Saltro-versus-Base contrasts:\n")
+print(focal_comparison_3d, row.names = FALSE)
+
+# Global product × risk-class interaction
+interaction_comparison_3d <- bind_rows(
+  lapply(names(models_3d), function(nm) {
+
+    a <- as.data.frame(
+      stats::anova(models_3d[[nm]], type = 3)
+    )
+
+    tibble(
+      model = nm,
+      F_value = a["product:risk_class", "F value"],
+      p_value = a["product:risk_class", "Pr(>F)"]
+    )
+  })
+)
+
+cat("\nGlobal product × risk-class tests:\n")
+print(interaction_comparison_3d, row.names = FALSE)
+```
+
+```{r expanded-multiplicity}
+# Read-only; no model fitting
+
+pairs_expanded_3i <- as.data.frame(
+  summary(
+    pairs(
+      emmeans::emmeans(
+        m_yield_noph_expanded,
+        ~ product | risk_class * sds_tol
+      )
+    )
+  )
+) %>%
+  dplyr::mutate(
+    p_raw = 2 * stats::pt(
+      abs(t.ratio),
+      df = df,
+      lower.tail = FALSE
+    ),
+    p_holm_90 = stats::p.adjust(p_raw, method = "holm"),
+    p_bh_90 = stats::p.adjust(p_raw, method = "BH")
+  )
+
+cat("Number of contrasts:", nrow(pairs_expanded_3i), "\n")
+
+pairs_expanded_3i %>%
+  dplyr::filter(
+    as.character(risk_class) == "3-5.Low"
+  ) %>%
+  dplyr::select(
+    risk_class, sds_tol, contrast,
+    estimate, p.value, p_raw,
+    p_holm_90, p_bh_90
+  ) %>%
+  print(row.names = FALSE)
+
+cat(
+  "\nHolm-significant contrasts across all 90:",
+  sum(pairs_expanded_3i$p_holm_90 < 0.05),
+  "\n"
+)
+```
+
+# Sensitivity and internal temporal validation
+
+```{r loso}
+library(lme4)
+library(emmeans)
+
+# Geographic site-years represented in focal risk category
+loso_sites <- df %>%
+  filter(
+    as.character(fv_level) == "3-5",
+    as.character(scn_level) == "Low"
+  ) %>%
+  distinct(siteyear) %>%
+  pull(siteyear) %>%
+  as.character()
+
+stopifnot(length(loso_sites) > 0L)
+cat("Number of contributing LOSO site-years:", length(loso_sites), "\n")
+
+loso_refit <- function(excluded_siteyear) {
+
+  reduced_df <- df %>%
+    filter(as.character(siteyear) != excluded_siteyear)
+
+  # Fit model once
+  fit <- update(
+    m_yield_decision,
+    data = reduced_df
+  )
+
+  # ----------------------------------------
+  # 2K. Focal Saltro vs Base contrasts
+  # ----------------------------------------
+
+  focal_emm <- emmeans(
+    fit,
+    ~ product | risk_class * sds_tol,
+    at = list(risk_class = "3-5.Low")
+  )
+
+  focal_contrasts <- as.data.frame(
+    summary(
+      contrast(focal_emm, method = "pairwise"),
+      infer = c(TRUE, TRUE)
+    )
+  )
+
+  contrasts <- focal_contrasts %>%
+    filter(
+      contrast == "Base - Saltro",
+      as.character(risk_class) == "3-5.Low"
+    ) %>%
+    mutate(
+      excluded_siteyear = excluded_siteyear,
+
+      # Reverse Base - Saltro to Saltro - Base
+      saltro_gain = -estimate,
+
+      # Reverse and swap confidence limits
+      gain_lower_CL = -upper.CL,
+      gain_upper_CL = -lower.CL,
+
+      .before = 1
+    ) %>%
+    select(
+      excluded_siteyear, sds_tol,
+      saltro_gain, SE, df,
+      gain_lower_CL, gain_upper_CL,
+      p.value
+    )
+
+  # ----------------------------------------
+  # 2L. Diagnostics from SAME fitted model
+  # ----------------------------------------
+
+  convergence_messages <- fit@optinfo$conv$lme4$messages
+
+  diagnostics <- tibble(
+    excluded_siteyear = excluded_siteyear,
+    nobs = nobs(fit),
+    singular = lme4::isSingular(fit),
+    convergence_messages = paste(
+      convergence_messages,
+      collapse = "; "
+    )
+  )
+
+  list(
+    contrasts = contrasts,
+    diagnostics = diagnostics
+  )
+}
+
+# One refit per contributing site-year
+loso_fits <- lapply(loso_sites, loso_refit)
+
+# Separate results without additional fitting
+loso_results <- bind_rows(
+  lapply(loso_fits, `[[`, "contrasts")
+)
+
+loso_diagnostics <- bind_rows(
+  lapply(loso_fits, `[[`, "diagnostics")
+)
+
+# ----------------------------------------
+# Validation
+# ----------------------------------------
+
+stopifnot(
+  length(loso_fits) == length(loso_sites),
+  nrow(loso_diagnostics) == length(loso_sites),
+  all(loso_results$gain_lower_CL <
+        loso_results$gain_upper_CL, na.rm = TRUE)
+)
+
+cat("\nLOSO contrasts:\n")
+
+loso_results %>%
+  arrange(sds_tol, saltro_gain) %>%
+  tibble::as_tibble() %>%
+  print(n = Inf, width = Inf)
+
+cat("\nLOSO model diagnostics:\n")
+
+print(loso_diagnostics, row.names = FALSE)
+
+export_table(loso_results, "decision_LOSO_focal_contrasts.csv")
+export_table(loso_diagnostics, "decision_LOSO_diagnostics.csv")
+```
+
+```{r loso-rank}
+# Read-only; no new refitting
+
+loso_rank_check <- lapply(loso_sites, function(s) {
+  reduced_df <- df[
+    as.character(df$siteyear) != s, ,
+  ]
+
+  X <- model.matrix(
+    lme4::nobars(formula(m_yield_decision)),
+    data = reduced_df
+  )
+
+  data.frame(
+    excluded_siteyear = s,
+    n_columns = ncol(X),
+    rank = qr(X)$rank,
+    rank_deficient = qr(X)$rank < ncol(X)
+  )
+}) |>
+  dplyr::bind_rows()
+
+print(loso_rank_check, row.names = FALSE)
+```
+
+```{r loyo}
+# -----------------------------
+# 4C.1. Observed matched treatment contrasts
+# -----------------------------
+
+df_validation_4c <- df_block_expanded_4a %>%
+  dplyr::mutate(
+    year = as.character(year),
+    product = as.character(product),
+    sds_tol = as.character(sds_tol),
+    risk_class = as.character(risk_class)
+  )
+
+observed_contrasts_4c <- df_validation_4c %>%
+  dplyr::group_by(
+    year, siteyear, exp_siteyear, rep,
+    sds_tol, risk_class,
+    ratio_fvfg_dnang, scn_count_rep,
+    product
+  ) %>%
+  dplyr::summarise(
+    mean_yield = mean(yield_kgha),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = product,
+    values_from = mean_yield
+  ) %>%
+  dplyr::filter(!is.na(Base)) %>%
+  tidyr::pivot_longer(
+    cols = c(ILEVO, Saltro),
+    names_to = "treatment",
+    values_to = "treated_yield"
+  ) %>%
+  dplyr::filter(!is.na(treated_yield)) %>%
+  dplyr::mutate(
+    observed_gain = treated_yield - Base
+  )
+
+cat("\nMatched validation support by year:\n")
+
+observed_contrasts_4c %>%
+  dplyr::group_by(year, treatment) %>%
+  dplyr::summarise(
+    n_matched_profiles = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(siteyear),
+    n_exp_siteyears = dplyr::n_distinct(exp_siteyear),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf, width = Inf)
+
+cat("\nCandidate decision-window validation support:\n")
+
+observed_contrasts_4c %>%
+  dplyr::filter(risk_class == "3-5.Low") %>%
+  dplyr::group_by(year, treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_matched_profiles = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(siteyear),
+    n_exp_siteyears = dplyr::n_distinct(exp_siteyear),
+    mean_observed_gain = mean(observed_gain),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf, width = Inf)
+
+# -----------------------------
+# 4C.2. Leave-one-year-out validation
+# -----------------------------
+
+years_4c <- sort(unique(as.character(
+  df_block_expanded_4a$year
+)))
+
+run_loyo_4c <- function(heldout_year) {
+
+  cat("\nWithholding", heldout_year, "\n")
+
+  train <- df_block_expanded_4a %>%
+    dplyr::filter(as.character(year) != heldout_year) %>%
+    droplevels()
+
+  ctrl <- lme4::lmerControl(
+    optimizer = "bobyqa",
+    optCtrl = list(maxfun = 2e5)
+  )
+
+  # Risk-stratified model
+  fit_risk <- lme4::lmer(
+    yield_kgha ~ product * risk_class +
+      product * sds_tol +
+      (1 | siteyear) +
+      (1 | exp_siteyear) +
+      (1 | rep_exp_siteyear),
+    data = train,
+    REML = FALSE,
+    control = ctrl,
+    na.action = na.fail
+  )
+
+  # Benchmark: treatment response constant across risk classes
+  fit_constant <- lme4::lmer(
+    yield_kgha ~ product * sds_tol +
+      risk_class +
+      (1 | siteyear) +
+      (1 | exp_siteyear) +
+      (1 | rep_exp_siteyear),
+    data = train,
+    REML = FALSE,
+    control = ctrl,
+    na.action = na.fail
+  )
+
+  base_ref <- match("Base", levels(train$product))
+
+  # Risk-specific predicted treatment gains
+  emm_risk <- emmeans::emmeans(
+    fit_risk,
+    ~ product | risk_class * sds_tol,
+    lmer.df = "asymptotic"
+  )
+
+  pred_risk <- emmeans::contrast(
+    emm_risk,
+    method = "trt.vs.ctrl",
+    ref = base_ref,
+    adjust = "none"
+  ) %>%
+    as.data.frame() %>%
+    tibble::as_tibble() %>%
+    dplyr::transmute(
+      year = heldout_year,
+      risk_class = as.character(risk_class),
+      sds_tol = as.character(sds_tol),
+      treatment = sub(" - Base$", "", contrast),
+      predicted_risk = estimate
+    )
+
+  # Benchmark predicted treatment gains
+  emm_constant <- emmeans::emmeans(
+    fit_constant,
+    ~ product | sds_tol,
+    lmer.df = "asymptotic"
+  )
+
+  pred_constant <- emmeans::contrast(
+    emm_constant,
+    method = "trt.vs.ctrl",
+    ref = base_ref,
+    adjust = "none"
+  ) %>%
+    as.data.frame() %>%
+    tibble::as_tibble() %>%
+    dplyr::transmute(
+      year = heldout_year,
+      sds_tol = as.character(sds_tol),
+      treatment = sub(" - Base$", "", contrast),
+      predicted_constant = estimate
+    )
+
+  # Capture diagnostics without additional refits
+  model_diagnostics <- function(fit, label) {
+    tibble::tibble(
+      heldout_year = heldout_year,
+      model = label,
+      n_training = stats::nobs(fit),
+      singular = lme4::isSingular(fit),
+      dropped_coefficients = length(
+        attr(lme4::getME(fit, "X"), "col.dropped")
+      ),
+      convergence_messages = paste(
+        fit@optinfo$conv$lme4$messages,
+        collapse = "; "
+      )
+    )
+  }
+
+  list(
+    pred_risk = pred_risk,
+    pred_constant = pred_constant,
+    diagnostics = dplyr::bind_rows(
+      model_diagnostics(fit_risk, "Risk-stratified"),
+      model_diagnostics(fit_constant, "Constant response")
+    )
+  )
+}
+
+# Execute five folds (10 total model fits)
+loyo_fits_4c <- lapply(years_4c, run_loyo_4c)
+names(loyo_fits_4c) <- years_4c
+
+loyo_diagnostics_4c <- dplyr::bind_rows(
+  lapply(loyo_fits_4c, `[[`, "diagnostics")
+)
+
+loyo_predictions_risk_4c <- dplyr::bind_rows(
+  lapply(loyo_fits_4c, `[[`, "pred_risk")
+)
+
+loyo_predictions_constant_4c <- dplyr::bind_rows(
+  lapply(loyo_fits_4c, `[[`, "pred_constant")
+)
+
+cat("\nLOYO model diagnostics:\n")
+
+print(loyo_diagnostics_4c, n = Inf, width = Inf)
+
+# Join held-out predictions to observed treatment responses
+loyo_validation_4c <- observed_contrasts_4c %>%
+  dplyr::left_join(
+    loyo_predictions_risk_4c,
+    by = c("year", "risk_class", "sds_tol", "treatment")
+  ) %>%
+  dplyr::left_join(
+    loyo_predictions_constant_4c,
+    by = c("year", "sds_tol", "treatment")
+  )
+
+stopifnot(
+  nrow(loyo_validation_4c) ==
+    nrow(observed_contrasts_4c)
+)
+
+# Check out-of-sample estimability
+cat("\nPrediction coverage by held-out year:\n")
+
+loyo_validation_4c %>%
+  dplyr::group_by(year) %>%
+  dplyr::summarise(
+    n_observed = dplyr::n(),
+    n_risk_predicted = sum(is.finite(predicted_risk)),
+    n_constant_predicted = sum(
+      is.finite(predicted_constant)
+    ),
+    n_jointly_predicted = sum(
+      is.finite(predicted_risk) &
+        is.finite(predicted_constant)
+    ),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf, width = Inf)
+
+# -----------------------------
+# 4C.3. Out-of-sample performance
+# -----------------------------
+
+loyo_siteyear_4c <- loyo_validation_4c %>%
+  dplyr::filter(
+    is.finite(predicted_risk),
+    is.finite(predicted_constant)
+  ) %>%
+  dplyr::group_by(
+    year, siteyear, risk_class,
+    treatment, sds_tol
+  ) %>%
+  dplyr::summarise(
+    n_matched_profiles = dplyr::n(),
+    observed_gain = mean(observed_gain),
+    predicted_risk = mean(predicted_risk),
+    predicted_constant = mean(predicted_constant),
+    .groups = "drop"
+  )
+
+loyo_long_4c <- loyo_siteyear_4c %>%
+  tidyr::pivot_longer(
+    cols = c(predicted_risk, predicted_constant),
+    names_to = "model",
+    values_to = "predicted_gain"
+  ) %>%
+  dplyr::mutate(
+    model = dplyr::recode(
+      model,
+      predicted_risk = "Risk-stratified",
+      predicted_constant = "Constant response"
+    ),
+    error = predicted_gain - observed_gain
+  )
+
+# Overall performance across all risk classes
+loyo_performance_4c <- loyo_long_4c %>%
+  dplyr::group_by(model, treatment) %>%
+  dplyr::summarise(
+    n_validation_cells = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(siteyear),
+    RMSE = sqrt(mean(error^2)),
+    MAE = mean(abs(error)),
+    bias = mean(error),
+    .groups = "drop"
+  )
+
+cat("\nOverall out-of-sample performance:\n")
+
+print(loyo_performance_4c, n = Inf, width = Inf)
+
+# Performance within the candidate decision window
+loyo_focal_performance_4c <- loyo_long_4c %>%
+  dplyr::filter(risk_class == "3-5.Low") %>%
+  dplyr::group_by(model, treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_validation_cells = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(siteyear),
+    mean_observed_gain = mean(observed_gain),
+    mean_predicted_gain = mean(predicted_gain),
+    RMSE = sqrt(mean(error^2)),
+    MAE = mean(abs(error)),
+    bias = mean(error),
+    .groups = "drop"
+  )
+
+cat("\nCandidate decision-window predictive performance:\n")
+
+print(loyo_focal_performance_4c, n = Inf, width = Inf)
+
+# Year-specific observed vs. predicted gains
+loyo_focal_year_4c <- loyo_siteyear_4c %>%
+  dplyr::filter(risk_class == "3-5.Low") %>%
+  dplyr::group_by(year, treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_siteyears = dplyr::n_distinct(siteyear),
+    observed_gain = mean(observed_gain),
+    predicted_risk = mean(predicted_risk),
+    predicted_constant = mean(predicted_constant),
+    .groups = "drop"
+  )
+
+cat("\nObserved versus predicted annual focal responses:\n")
+
+print(loyo_focal_year_4c, n = Inf, width = Inf)
+
+
+export_table(loyo_diagnostics_4c, "decision_LOYO_diagnostics.csv")
+export_table(loyo_validation_4c, "decision_LOYO_predictions.csv")
+export_table(loyo_performance_4c, "decision_LOYO_overall_performance.csv")
+export_table(loyo_focal_performance_4c, "decision_LOYO_focal_performance.csv")
+export_table(loyo_focal_year_4c, "decision_LOYO_annual_focal_responses.csv")
+```
+
+```{r cutoff-populations}
+# -----------------------------
+# 4D.1. Risk-class boundary sensitivity
+# -----------------------------
+
+cutoff_scenarios_4d <- tibble::tribble(
+  ~scenario,             ~fv_lower, ~fv_upper, ~scn_cutoff,
+  "Original",                  3.0,       5.0,        2000,
+  "Fv lower = 2.5",            2.5,       5.0,        2000,
+  "Fv lower = 3.5",            3.5,       5.0,        2000,
+  "Fv upper = 4.5",            3.0,       4.5,        2000,
+  "Fv upper = 5.5",            3.0,       5.5,        2000,
+  "SCN cutoff = 1500",         3.0,       5.0,        1500,
+  "SCN cutoff = 2500",         3.0,       5.0,        2500
+)
+
+# Preserve original zero and low-Fv categories.
+# Change only the candidate-window boundaries.
+
+reclassify_4d <- function(data, fv_lower, fv_upper, scn_cutoff) {
+
+  data %>%
+    dplyr::mutate(
+      fv_class_4d = dplyr::case_when(
+        ratio_fvfg_dnang == 0 ~ "0",
+        ratio_fvfg_dnang < 1 ~ "0-1",
+        ratio_fvfg_dnang < fv_lower ~ "Below_window",
+        ratio_fvfg_dnang < fv_upper ~ "Window",
+        TRUE ~ "Above_window"
+      ),
+
+      scn_class_4d = dplyr::case_when(
+        scn_count_rep == 0 ~ "None",
+        scn_count_rep < scn_cutoff ~ "Low",
+        TRUE ~ "High"
+      ),
+
+      fv_class_4d = factor(
+        fv_class_4d,
+        levels = c(
+          "0", "0-1", "Below_window",
+          "Window", "Above_window"
+        )
+      ),
+
+      scn_class_4d = factor(
+        scn_class_4d,
+        levels = c("None", "Low", "High")
+      ),
+
+      risk_class_4d = interaction(
+        fv_class_4d, scn_class_4d,
+        drop = TRUE
+      )
+    )
+}
+
+# Confirm that original boundaries reproduce existing assignments
+original_check_4d <- reclassify_4d(
+  df_block_expanded_4a,
+  fv_lower = 3,
+  fv_upper = 5,
+  scn_cutoff = 2000
+)
+
+stopifnot(
+  all(
+    (as.character(original_check_4d$risk_class) == "3-5.Low") ==
+      (as.character(original_check_4d$risk_class_4d) ==
+         "Window.Low")
+  )
+)
+
+# Create scenario-specific datasets
+sensitivity_data_4d <- lapply(
+  seq_len(nrow(cutoff_scenarios_4d)),
+  function(i) {
+
+    sc <- cutoff_scenarios_4d[i, ]
+
+    reclassify_4d(
+      df_block_expanded_4a,
+      fv_lower = sc$fv_lower,
+      fv_upper = sc$fv_upper,
+      scn_cutoff = sc$scn_cutoff
+    ) %>%
+      dplyr::mutate(scenario = sc$scenario)
+  }
+)
+
+names(sensitivity_data_4d) <- cutoff_scenarios_4d$scenario
+
+# Confirm unchanged analytical populations
+stopifnot(
+  all(vapply(
+    sensitivity_data_4d,
+    nrow,
+    integer(1)
+  ) == nrow(df_block_expanded_4a))
+)
+
+# Overall support within each candidate window
+sensitivity_support_4d <- dplyr::bind_rows(
+  sensitivity_data_4d
+) %>%
+  dplyr::filter(risk_class_4d == "Window.Low") %>%
+  dplyr::group_by(scenario) %>%
+  dplyr::summarise(
+    n_plots = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(siteyear),
+    n_exp_siteyears = dplyr::n_distinct(exp_siteyear),
+    n_years = dplyr::n_distinct(year),
+    n_products = dplyr::n_distinct(product),
+    .groups = "drop"
+  )
+
+cat("\nCandidate-window support across cutoff scenarios:\n")
+
+print(sensitivity_support_4d, n = Inf, width = Inf)
+
+# Treatment-specific support
+sensitivity_treatment_support_4d <- dplyr::bind_rows(
+  sensitivity_data_4d
+) %>%
+  dplyr::filter(risk_class_4d == "Window.Low") %>%
+  dplyr::group_by(scenario, product, sds_tol) %>%
+  dplyr::summarise(
+    n_plots = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(siteyear),
+    .groups = "drop"
+  )
+
+print(sensitivity_treatment_support_4d, n = Inf, width = Inf)
+
+# Identify the 2021 held-out profiles that lacked predictions
+cat("\nUnpredicted LOYO profiles:\n")
+
+loyo_validation_4c %>%
+  dplyr::filter(!is.finite(predicted_risk)) %>%
+  dplyr::count(
+    year, risk_class, treatment, sds_tol,
+    name = "n_profiles"
+  ) %>%
+  print(n = Inf, width = Inf)
+```
+
+```{r cutoff-models}
+# -----------------------------
+# 4D.2. Cutoff sensitivity models
+# -----------------------------
+
+run_sensitivity_4d <- function(scenario_name) {
+
+  cat("\nEvaluating:", scenario_name, "\n")
+
+  dat <- sensitivity_data_4d[[scenario_name]]
+
+  if (scenario_name == "Original") {
+
+    # Reuse the existing model
+    fit <- m_decision_expanded_block_4a
+    risk_var <- "risk_class"
+    focal_class <- "3-5.Low"
+
+  } else {
+
+    fit <- lmerTest::lmer(
+      yield_kgha ~ product * risk_class_4d +
+        product * sds_tol +
+        (1 | siteyear) +
+        (1 | exp_siteyear) +
+        (1 | rep_exp_siteyear),
+      data = dat,
+      REML = FALSE,
+      control = lme4::lmerControl(
+        optimizer = "bobyqa",
+        optCtrl = list(maxfun = 2e5)
+      ),
+      na.action = na.fail
+    )
+
+    risk_var <- "risk_class_4d"
+    focal_class <- "Window.Low"
+  }
+
+  if (!inherits(fit, "lmerModLmerTest")) {
+    fit <- lmerTest::as_lmerModLmerTest(fit)
+  }
+
+  # Global product × risk-class interaction
+  aov_tbl <- stats::anova(
+    fit,
+    type = 3,
+    ddf = "Satterthwaite"
+  )
+
+  interaction_term <- paste0("product:", risk_var)
+
+  diagnostics <- tibble::tibble(
+    scenario = scenario_name,
+    nobs = stats::nobs(fit),
+    AIC = stats::AIC(fit),
+    singular = lme4::isSingular(fit),
+    dropped_coefficients = length(
+      attr(lme4::getME(fit, "X"), "col.dropped")
+    ),
+    convergence_messages = paste(
+      fit@optinfo$conv$lme4$messages,
+      collapse = "; "
+    ),
+    F_product_risk = aov_tbl[
+      interaction_term, "F value"
+    ],
+    p_product_risk = aov_tbl[
+      interaction_term, "Pr(>F)"
+    ]
+  )
+
+  # Estimated marginal means within risk × tolerance strata
+  emm_formula <- stats::as.formula(
+    paste("~ product |", risk_var, "* sds_tol")
+  )
+
+  emm <- emmeans::emmeans(
+    fit,
+    specs = emm_formula,
+    data = dat,
+    lmer.df = "satterthwaite"
+  )
+
+  pair_obj <- emmeans::contrast(
+    emm,
+    method = "pairwise"
+  )
+
+  # Tukey adjustment within each three-product family
+  tukey_tbl <- as.data.frame(
+    summary(
+      pair_obj,
+      infer = c(TRUE, TRUE),
+      adjust = "tukey"
+    )
+  )
+
+  # Unadjusted P-values for model-wide Holm correction
+  raw_tbl <- as.data.frame(
+    summary(pair_obj, adjust = "none")
+  )
+
+  stopifnot(
+    identical(
+      tukey_tbl$contrast,
+      raw_tbl$contrast
+    ),
+    identical(
+      tukey_tbl[[risk_var]],
+      raw_tbl[[risk_var]]
+    ),
+    identical(
+      tukey_tbl$sds_tol,
+      raw_tbl$sds_tol
+    )
+  )
+
+  tukey_tbl$p_raw <- raw_tbl$p.value
+
+  tukey_tbl$p_holm_all <- stats::p.adjust(
+    raw_tbl$p.value,
+    method = "holm"
+  )
+
+  contrast_results <- tukey_tbl %>%
+    tibble::as_tibble() %>%
+    dplyr::mutate(
+      scenario = scenario_name,
+      risk_class = as.character(.data[[risk_var]]),
+      focal = risk_class == focal_class
+    ) %>%
+    dplyr::rename(p_tukey = p.value)
+
+  # Express treatment contrasts as positive yield gains
+  # relative to the base treatment
+  focal_results <- contrast_results %>%
+    dplyr::filter(
+      focal,
+      contrast %in% c(
+        "Base - ILEVO",
+        "Base - Saltro"
+      )
+    ) %>%
+    dplyr::transmute(
+      scenario,
+      sds_tol,
+      treatment = sub("Base - ", "", contrast),
+      yield_gain = -estimate,
+      SE,
+      gain_lower_CL = -upper.CL,
+      gain_upper_CL = -lower.CL,
+      p_tukey,
+      p_raw,
+      p_holm_all
+    )
+
+  list(
+    diagnostics = diagnostics,
+    contrasts = contrast_results,
+    focal = focal_results
+  )
+}
+
+# Fit six alternative models; reuse original model
+sensitivity_results_4d <- lapply(
+  cutoff_scenarios_4d$scenario,
+  run_sensitivity_4d
+)
+
+names(sensitivity_results_4d) <-
+  cutoff_scenarios_4d$scenario
+
+sensitivity_diagnostics_4d <- dplyr::bind_rows(
+  lapply(sensitivity_results_4d, `[[`, "diagnostics")
+)
+
+sensitivity_contrasts_4d <- dplyr::bind_rows(
+  lapply(sensitivity_results_4d, `[[`, "contrasts")
+)
+
+sensitivity_focal_4d <- dplyr::bind_rows(
+  lapply(sensitivity_results_4d, `[[`, "focal")
+)
+
+cat("\nCutoff sensitivity model diagnostics:\n")
+
+print(
+  sensitivity_diagnostics_4d,
+  n = Inf,
+  width = Inf
+)
+
+cat("\nCandidate-window treatment contrasts:\n")
+
+print(
+  sensitivity_focal_4d,
+  n = Inf,
+  width = Inf
+)
+
+# Export reproducible supplementary material
+export_table(
+  sensitivity_diagnostics_4d,
+  "cutoff_sensitivity_model_diagnostics.csv"
+)
+
+export_table(
+  sensitivity_contrasts_4d,
+  "cutoff_sensitivity_all_contrasts.csv"
+)
+
+export_table(
+  sensitivity_focal_4d,
+  "cutoff_sensitivity_focal_contrasts.csv"
+)
+
+sensitivity_summary_4d <- sensitivity_focal_4d %>%
+  dplyr::group_by(treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_scenarios = dplyr::n(),
+    min_gain = min(yield_gain),
+    median_gain = median(yield_gain),
+    max_gain = max(yield_gain),
+    n_positive_gain = sum(yield_gain > 0),
+    n_positive_CL = sum(gain_lower_CL > 0),
+    n_tukey_significant = sum(p_tukey < 0.05),
+    n_holm_significant = sum(p_holm_all < 0.05),
+    n_above_break_even = sum(
+      gain_lower_CL > break_even_3x
+    ),
+    .groups = "drop"
+  )
+
+print(
+  sensitivity_summary_4d,
+  n = Inf,
+  width = Inf
+)
+
+export_table(sensitivity_summary_4d, "decision_cutoff_sensitivity_summary.csv")
+```
+
+# Disease and disease-conditioned yield models
+
+```{r disease-populations}
+# -----------------------------
+# 5A. Endpoint-specific populations
+# -----------------------------
+
+df_disease_5a <- df_raw %>%
+  dplyr::mutate(
+    year = factor(year),
+    product = factor(
+      product,
+      levels = c("Base", "ILEVO", "Saltro")
+    ),
+    sds_tol = factor(
+      sds_tol,
+      levels = c("r", "s")
+    ),
+
+    siteyear = factor(
+      paste(location, year, sep = "_")
+    ),
+
+    exp_siteyear = interaction(
+      siteyear, exp, drop = TRUE
+    ),
+
+    rep_exp_siteyear = interaction(
+      exp_siteyear, rep, drop = TRUE
+    )
+  ) %>%
+  dplyr::filter(
+    is.finite(ratio_fvfg_dnang),
+    ratio_fvfg_dnang >= 0,
+    is.finite(scn_count_rep),
+    scn_count_rep >= 0,
+    !is.na(product),
+    !is.na(sds_tol),
+    !is.na(siteyear),
+    !is.na(exp_siteyear),
+    !is.na(rep_exp_siteyear)
+  ) %>%
+  dplyr::mutate(
+    log10_fv = log10(ratio_fvfg_dnang + 0.001),
+    log10_scn = log10(scn_count_rep + 1)
+  )
+
+# RDX: no requirement for DRW, FDX or yield
+df_rdx_5a <- df_disease_5a %>%
+  dplyr::filter(
+    is.finite(rdx),
+    rdx >= 0
+  ) %>%
+  dplyr::mutate(
+    log1p_rdx = log1p(rdx),
+    z_log10_fv = as.numeric(scale(log10_fv)),
+    z_log10_scn = as.numeric(scale(log10_scn))
+  ) %>%
+  droplevels()
+
+# pH-complete RDX population
+df_rdx_ph_5a <- df_rdx_5a %>%
+  dplyr::filter(is.finite(soil_ph)) %>%
+  dplyr::mutate(
+    z_soil_ph = as.numeric(scale(soil_ph))
+  ) %>%
+  droplevels()
+
+# DRW-restricted populations for sensitivity assessment
+df_rdx_drw_5a <- df_rdx_5a %>%
+  dplyr::filter(is.finite(drw)) %>%
+  droplevels()
+
+df_rdx_drw_ph_5a <- df_rdx_ph_5a %>%
+  dplyr::filter(is.finite(drw)) %>%
+  droplevels()
+
+# FDX: independent endpoint-specific eligibility
+df_fdx_5a <- df_disease_5a %>%
+  dplyr::filter(
+    is.finite(fdx),
+    fdx >= 0
+  ) %>%
+  dplyr::mutate(
+    log1p_fdx = log1p(fdx),
+    z_log10_fv = as.numeric(scale(log10_fv)),
+    z_log10_scn = as.numeric(scale(log10_scn))
+  ) %>%
+  droplevels()
+
+df_fdx_ph_5a <- df_fdx_5a %>%
+  dplyr::filter(is.finite(soil_ph)) %>%
+  dplyr::mutate(
+    z_soil_ph = as.numeric(scale(soil_ph))
+  ) %>%
+  droplevels()
+
+# Population audit
+audit_disease_population_5a <- function(dat, label) {
+
+  tibble::tibble(
+    population = label,
+    n_records = nrow(dat),
+    n_siteyears = dplyr::n_distinct(dat$siteyear),
+    n_exp_siteyears = dplyr::n_distinct(dat$exp_siteyear),
+    n_blocks = dplyr::n_distinct(dat$rep_exp_siteyear),
+    n_years = dplyr::n_distinct(dat$year),
+    years = paste(
+      sort(unique(as.character(dat$year))),
+      collapse = ", "
+    )
+  )
+}
+
+disease_population_audit_5a <- dplyr::bind_rows(
+  audit_disease_population_5a(
+    df_rdx_5a, "RDX: expanded"
+  ),
+  audit_disease_population_5a(
+    df_rdx_ph_5a, "RDX: pH-complete"
+  ),
+  audit_disease_population_5a(
+    df_rdx_drw_5a, "RDX: DRW-restricted"
+  ),
+  audit_disease_population_5a(
+    df_rdx_drw_ph_5a, "RDX: DRW- and pH-restricted"
+  ),
+  audit_disease_population_5a(
+    df_fdx_5a, "FDX: expanded"
+  ),
+  audit_disease_population_5a(
+    df_fdx_ph_5a, "FDX: pH-complete"
+  )
+)
+
+print(
+  disease_population_audit_5a,
+  n = Inf,
+  width = Inf
+)
+
+export_table(
+  disease_population_audit_5a,
+  "disease_endpoint_population_audit.csv"
+)
+```
+
+```{r disease-full-models}
+# -----------------------------
+# 5B. Revised disease-response models
+# -----------------------------
+
+fit_disease_5b <- function(
+    dat,
+    response,
+    include_ph = FALSE,
+    product_tol_interaction = FALSE
+) {
+
+  fixed_terms <- c(
+    "z_log10_fv",
+    "z_log10_scn",
+    if (product_tol_interaction) {
+      "product * sds_tol"
+    } else {
+      c("product", "sds_tol")
+    }
+  )
+
+  if (include_ph) {
+    fixed_terms <- c(fixed_terms, "z_soil_ph")
+  }
+
+  model_formula <- stats::reformulate(
+    termlabels = c(
+      fixed_terms,
+      "(1 | siteyear)",
+      "(1 | exp_siteyear)",
+      "(1 | rep_exp_siteyear)"
+    ),
+    response = response
+  )
+
+  lmerTest::lmer(
+    formula = model_formula,
+    data = dat,
+    REML = FALSE,
+    control = lme4::lmerControl(
+      optimizer = "bobyqa",
+      optCtrl = list(maxfun = 2e5)
+    ),
+    na.action = na.fail
+  )
+}
+
+# -----------------------------
+# RDX models
+# -----------------------------
+
+m_rdx_expanded_5b <- fit_disease_5b(
+  df_rdx_5a,
+  response = "log1p_rdx",
+  product_tol_interaction = TRUE
+)
+
+m_rdx_matched_noph_5b <- fit_disease_5b(
+  df_rdx_ph_5a,
+  response = "log1p_rdx",
+  product_tol_interaction = TRUE
+)
+
+m_rdx_matched_ph_5b <- fit_disease_5b(
+  df_rdx_ph_5a,
+  response = "log1p_rdx",
+  include_ph = TRUE,
+  product_tol_interaction = TRUE
+)
+
+m_rdx_drw_ph_5b <- fit_disease_5b(
+  df_rdx_drw_ph_5a,
+  response = "log1p_rdx",
+  include_ph = TRUE,
+  product_tol_interaction = TRUE
+)
+
+# -----------------------------
+# FDX models
+# -----------------------------
+
+m_fdx_expanded_5b <- fit_disease_5b(
+  df_fdx_5a,
+  response = "log1p_fdx"
+)
+
+m_fdx_matched_noph_5b <- fit_disease_5b(
+  df_fdx_ph_5a,
+  response = "log1p_fdx"
+)
+
+m_fdx_matched_ph_5b <- fit_disease_5b(
+  df_fdx_ph_5a,
+  response = "log1p_fdx",
+  include_ph = TRUE
+)
+
+# -----------------------------
+# Model registry
+# -----------------------------
+
+disease_models_5b <- list(
+  RDX_expanded = m_rdx_expanded_5b,
+  RDX_matched_noph = m_rdx_matched_noph_5b,
+  RDX_matched_ph = m_rdx_matched_ph_5b,
+  RDX_DRW_restricted_ph = m_rdx_drw_ph_5b,
+  FDX_expanded = m_fdx_expanded_5b,
+  FDX_matched_noph = m_fdx_matched_noph_5b,
+  FDX_matched_ph = m_fdx_matched_ph_5b
+)
+
+# -----------------------------
+# Model diagnostics
+# -----------------------------
+
+disease_diagnostics_5b <- dplyr::bind_rows(
+  lapply(names(disease_models_5b), function(nm) {
+
+    fit <- disease_models_5b[[nm]]
+    mf <- stats::model.frame(fit)
+
+    tibble::tibble(
+      model = nm,
+      nobs = stats::nobs(fit),
+      n_siteyears = dplyr::n_distinct(mf$siteyear),
+      n_exp_siteyears = dplyr::n_distinct(mf$exp_siteyear),
+      n_blocks = dplyr::n_distinct(mf$rep_exp_siteyear),
+      AIC = stats::AIC(fit),
+      singular = lme4::isSingular(fit),
+      dropped_coefficients = length(
+        attr(lme4::getME(fit, "X"), "col.dropped")
+      ),
+      convergence_messages = paste(
+        fit@optinfo$conv$lme4$messages,
+        collapse = "; "
+      )
+    )
+  })
+)
+
+cat("\nDisease model diagnostics:\n")
+
+print(
+  disease_diagnostics_5b,
+  n = Inf,
+  width = Inf
+)
+
+# -----------------------------
+# Type III fixed-effect tests
+# -----------------------------
+
+disease_tests_5b <- dplyr::bind_rows(
+  lapply(names(disease_models_5b), function(nm) {
+
+    stats::anova(
+      disease_models_5b[[nm]],
+      type = 3,
+      ddf = "Satterthwaite"
+    ) %>%
+      as.data.frame() %>%
+      tibble::rownames_to_column("term") %>%
+      tibble::as_tibble() %>%
+      dplyr::mutate(model = nm) %>%
+      dplyr::select(
+        model,
+        term,
+        NumDF,
+        DenDF,
+        F_value = `F value`,
+        p_value = `Pr(>F)`
+      )
+  })
+)
+
+cat("\nDisease model fixed-effect tests:\n")
+
+print(disease_tests_5b, n = Inf, width = Inf)
+
+# -----------------------------
+# Continuous pathogen and pH coefficients
+# -----------------------------
+
+disease_coefficients_5b <- dplyr::bind_rows(
+  lapply(names(disease_models_5b), function(nm) {
+
+    coef(summary(disease_models_5b[[nm]])) %>%
+      as.data.frame() %>%
+      tibble::rownames_to_column("term") %>%
+      tibble::as_tibble() %>%
+      dplyr::mutate(model = nm) %>%
+      dplyr::select(model, dplyr::everything())
+  })
+)
+
+cat("\nPathogen and pH coefficient estimates:\n")
+
+disease_coefficients_5b %>%
+  dplyr::filter(
+    term %in% c(
+      "z_log10_fv",
+      "z_log10_scn",
+      "z_soil_ph"
+    )
+  ) %>%
+  print(n = Inf, width = Inf)
+
+# -----------------------------
+# Valid same-row pH comparisons
+# -----------------------------
+
+cat("\nRDX: incremental contribution of soil pH\n")
+
+print(stats::anova(
+  m_rdx_matched_noph_5b,
+  m_rdx_matched_ph_5b,
+  refit = FALSE
+))
+
+cat("\nFDX: incremental contribution of soil pH\n")
+
+print(stats::anova(
+  m_fdx_matched_noph_5b,
+  m_fdx_matched_ph_5b,
+  refit = FALSE
+))
+
+# -----------------------------
+# Archive results
+# -----------------------------
+
+export_table(
+  disease_diagnostics_5b,
+  "disease_model_diagnostics.csv"
+)
+
+export_table(
+  disease_tests_5b,
+  "disease_model_fixed_effect_tests.csv"
+)
+
+export_table(
+  disease_coefficients_5b,
+  "disease_model_coefficients.csv"
+)
+```
+
+```{r disease-emm-helper}
+# -----------------------------
+# 5C. Disease treatment contrasts
+# -----------------------------
+
+extract_disease_emm_5c <- function(
+    fit, dat, model_name, specs, comparison_type
+) {
+
+  emm <- emmeans::emmeans(
+    fit,
+    specs = specs,
+    data = dat,
+    lmer.df = "satterthwaite"
+  )
+
+  # Back-transform estimated marginal means
+  emm_tbl <- summary(
+    emm,
+    infer = c(TRUE, FALSE),
+    adjust = "none"
+  ) %>%
+    as.data.frame() %>%
+    tibble::as_tibble() %>%
+    dplyr::mutate(
+      model = model_name,
+      comparison_type = comparison_type,
+      index_bt = expm1(emmean),
+      lower_CL_bt = expm1(lower.CL),
+      upper_CL_bt = expm1(upper.CL)
+    )
+
+  # Tukey-adjusted pairwise comparisons
+  pair_tbl <- summary(
+    emmeans::contrast(
+      emm,
+      method = "pairwise"
+    ),
+    infer = c(TRUE, TRUE),
+    adjust = "tukey"
+  ) %>%
+    as.data.frame() %>%
+    tibble::as_tibble() %>%
+    dplyr::mutate(
+      model = model_name,
+      comparison_type = comparison_type,
+
+      # Ratio of geometric means on the index + 1 scale
+      ratio = exp(estimate),
+      ratio_lower_CL = exp(lower.CL),
+      ratio_upper_CL = exp(upper.CL)
+    )
+
+  list(
+    emm = emm_tbl,
+    contrasts = pair_tbl
+  )
+}
+
+# -----------------------------
+```
+
+```{r yield-disease-models}
+# -----------------------------
+# 5D. Disease-conditioned yield
+# -----------------------------
+
+df_yield_5d <- df_block_expanded_4a %>%
+  dplyr::mutate(
+    z_log10_fv = as.numeric(scale(log10_fv)),
+    z_log10_scn = as.numeric(scale(log10_scn))
+  )
+
+# Joint RDX and FDX availability
+df_yield_indices_5d <- df_yield_5d %>%
+  dplyr::filter(
+    is.finite(rdx),
+    is.finite(fdx),
+    rdx >= 0,
+    fdx >= 0
+  ) %>%
+  dplyr::mutate(
+    log1p_rdx = log1p(rdx),
+    log1p_fdx = log1p(fdx)
+  ) %>%
+  droplevels()
+
+# Joint disease measurements and soil pH
+df_yield_indices_ph_5d <- df_yield_indices_5d %>%
+  dplyr::filter(is.finite(soil_ph)) %>%
+  dplyr::mutate(
+    z_soil_ph = as.numeric(scale(soil_ph))
+  ) %>%
+  droplevels()
+
+# Consistent model structure
+fit_yield_5d <- function(
+    dat,
+    include_indices = FALSE,
+    include_ph = FALSE
+) {
+
+  fixed_terms <- c(
+    "z_log10_fv",
+    "z_log10_scn",
+    "product * sds_tol"
+  )
+
+  if (include_indices) {
+    fixed_terms <- c(
+      fixed_terms,
+      "log1p_rdx",
+      "log1p_fdx"
+    )
+  }
+
+  if (include_ph) {
+    fixed_terms <- c(fixed_terms, "z_soil_ph")
+  }
+
+  f <- stats::reformulate(
+    termlabels = c(
+      fixed_terms,
+      "(1 | siteyear)",
+      "(1 | exp_siteyear)",
+      "(1 | rep_exp_siteyear)"
+    ),
+    response = "yield_kgha"
+  )
+
+  lmerTest::lmer(
+    f,
+    data = dat,
+    REML = FALSE,
+    control = lme4::lmerControl(
+      optimizer = "bobyqa",
+      optCtrl = list(maxfun = 2e5)
+    ),
+    na.action = na.fail
+  )
+}
+
+# A. Expanded, no disease conditioning
+m_yield_expanded_5d <- fit_yield_5d(
+  df_yield_5d
+)
+
+# B. Matched population, no disease conditioning
+m_yield_matched_5d <- fit_yield_5d(
+  df_yield_indices_5d
+)
+
+# C. Matched population, disease-conditioned
+m_yield_indices_5d <- fit_yield_5d(
+  df_yield_indices_5d,
+  include_indices = TRUE
+)
+
+# D. pH-complete population, no disease conditioning
+m_yield_matched_ph_5d <- fit_yield_5d(
+  df_yield_indices_ph_5d,
+  include_ph = TRUE
+)
+
+# E. pH-complete population, disease-conditioned
+m_yield_indices_ph_5d <- fit_yield_5d(
+  df_yield_indices_ph_5d,
+  include_indices = TRUE,
+  include_ph = TRUE
+)
+
+yield_models_5d <- list(
+  A_expanded = m_yield_expanded_5d,
+  B_matched = m_yield_matched_5d,
+  C_disease_conditioned = m_yield_indices_5d,
+  D_matched_ph = m_yield_matched_ph_5d,
+  E_disease_conditioned_ph = m_yield_indices_ph_5d
+)
+
+# -----------------------------
+# Model diagnostics
+# -----------------------------
+
+yield_diagnostics_5d <- dplyr::bind_rows(
+  lapply(names(yield_models_5d), function(nm) {
+
+    fit <- yield_models_5d[[nm]]
+    mf <- stats::model.frame(fit)
+
+    tibble::tibble(
+      model = nm,
+      nobs = stats::nobs(fit),
+      n_siteyears = dplyr::n_distinct(mf$siteyear),
+      n_exp_siteyears = dplyr::n_distinct(mf$exp_siteyear),
+      n_blocks = dplyr::n_distinct(mf$rep_exp_siteyear),
+      AIC = stats::AIC(fit),
+      singular = lme4::isSingular(fit),
+      dropped_coefficients = length(
+        attr(lme4::getME(fit, "X"), "col.dropped")
+      ),
+      convergence_messages = paste(
+        fit@optinfo$conv$lme4$messages,
+        collapse = "; "
+      )
+    )
+  })
+)
+
+print(yield_diagnostics_5d, n = Inf, width = Inf)
+
+# -----------------------------
+# Fixed-effect tests
+# -----------------------------
+
+yield_tests_5d <- dplyr::bind_rows(
+  lapply(names(yield_models_5d), function(nm) {
+
+    stats::anova(
+      yield_models_5d[[nm]],
+      type = 3,
+      ddf = "Satterthwaite"
+    ) %>%
+      as.data.frame() %>%
+      tibble::rownames_to_column("term") %>%
+      tibble::as_tibble() %>%
+      dplyr::mutate(model = nm) %>%
+      dplyr::select(
+        model,
+        term,
+        NumDF,
+        DenDF,
+        F_value = `F value`,
+        p_value = `Pr(>F)`
+      )
+  })
+)
+
+print(yield_tests_5d, n = Inf, width = Inf)
+
+# -----------------------------
+# Biological coefficient estimates
+# -----------------------------
+
+yield_coefficients_5d <- dplyr::bind_rows(
+  lapply(names(yield_models_5d), function(nm) {
+
+    coef(summary(yield_models_5d[[nm]])) %>%
+      as.data.frame() %>%
+      tibble::rownames_to_column("term") %>%
+      tibble::as_tibble() %>%
+      dplyr::mutate(model = nm) %>%
+      dplyr::select(model, dplyr::everything())
+  })
+)
+
+yield_coefficients_5d %>%
+  dplyr::filter(
+    term %in% c(
+      "z_log10_fv",
+      "z_log10_scn",
+      "z_soil_ph",
+      "log1p_rdx",
+      "log1p_fdx"
+    )
+  ) %>%
+  print(n = Inf, width = Inf)
+
+# -----------------------------
+# Same-row likelihood-ratio comparisons
+# -----------------------------
+
+cat("\nIncremental association of RDX and FDX with yield:\n")
+
+print(stats::anova(
+  m_yield_matched_5d,
+  m_yield_indices_5d,
+  refit = FALSE
+))
+
+cat("\nIncremental association after accounting for pH:\n")
+
+print(stats::anova(
+  m_yield_matched_ph_5d,
+  m_yield_indices_ph_5d,
+  refit = FALSE
+))
+
+# -----------------------------
+# Archive outputs
+# -----------------------------
+
+export_table(
+  yield_diagnostics_5d,
+  "disease_conditioned_yield_diagnostics.csv"
+)
+
+export_table(
+  yield_tests_5d,
+  "disease_conditioned_yield_fixed_effects.csv"
+)
+
+export_table(
+  yield_coefficients_5d,
+  "disease_conditioned_yield_coefficients.csv"
+)
+```
+
+```{r yield-disease-contrasts}
+# -----------------------------
+# 5E. Yield treatment contrasts
+# -----------------------------
+
+yield_data_5e <- list(
+  A_expanded = df_yield_5d,
+  B_matched = df_yield_indices_5d,
+  C_disease_conditioned = df_yield_indices_5d,
+  D_matched_ph = df_yield_indices_ph_5d,
+  E_disease_conditioned_ph = df_yield_indices_ph_5d
+)
+
+yield_contrasts_5e <- dplyr::bind_rows(
+  lapply(names(yield_models_5d), function(nm) {
+
+    emm <- emmeans::emmeans(
+      yield_models_5d[[nm]],
+      ~ product | sds_tol,
+      data = yield_data_5e[[nm]],
+      lmer.df = "satterthwaite"
+    )
+
+    summary(
+      emmeans::contrast(emm, method = "pairwise"),
+      infer = c(TRUE, TRUE),
+      adjust = "tukey"
+    ) %>%
+      as.data.frame() %>%
+      tibble::as_tibble() %>%
+      dplyr::filter(
+        contrast %in% c(
+          "Base - ILEVO",
+          "Base - Saltro"
+        )
+      ) %>%
+      dplyr::transmute(
+        model = nm,
+        sds_tol,
+        treatment = sub("Base - ", "", contrast),
+        yield_gain = -estimate,
+        SE,
+        gain_lower_CL = -upper.CL,
+        gain_upper_CL = -lower.CL,
+        p_tukey = p.value
+      )
+  })
+)
+
+print(
+  yield_contrasts_5e,
+  n = Inf,
+  width = Inf
+)
+
+export_table(
+  yield_contrasts_5e,
+  "disease_conditioned_yield_contrasts.csv"
+)
+```
+
+## Select disease random-effect structures
+
+Reassess singularity using the new data. Drop only zero-variance random intercepts from singular fits, with unchanged fixed effects and observations. Do not assume that the previous list of boundary components remains correct.
+
+```{r disease-singularity-selection}
+# Use the same singularity tolerance as lme4::isSingular().
+singularity_tol <- 1e-4
+disease_models_final_6d <- disease_models_5b
+reduction_log <- list()
+for (nm in names(disease_models_5b)) {
+  full_fit <- disease_models_5b[[nm]]
+  fit <- full_fit
+  dropped <- character()
+  # Each candidate model has random intercepts only.
+  while (lme4::isSingular(fit, tol = singularity_tol)) {
+    theta <- lme4::getME(fit, "theta")
+    zero <- names(theta)[abs(theta) < singularity_tol]
+    if (!length(zero)) break
+    # Group names are recovered directly from cnms, not from record labels.
+    cnms <- names(lme4::getME(fit, "cnms"))
+    grp <- cnms[vapply(cnms, function(g) any(startsWith(zero, paste0(g, "."))), logical(1))]
+    if (!length(grp) || length(grp) >= length(cnms)) break
+    new_formula <- formula(fit)
+    for (g in grp) new_formula <- stats::update.formula(
+      new_formula, stats::as.formula(paste0(". ~ . - (1 | ", g, ")")))
+    same_rows <- stats::model.frame(full_fit)
+    new_fit <- lmerTest::lmer(new_formula, data = same_rows, REML = FALSE,
+      control = lme4::lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)),
+      na.action = na.fail)
+    stopifnot(nobs(new_fit) == nobs(full_fit),
+      identical(rownames(model.frame(new_fit)), rownames(model.frame(full_fit))),
+      identical(names(lme4::fixef(new_fit)), names(lme4::fixef(full_fit))))
+    fit <- new_fit
+    dropped <- c(dropped, grp)
+  }
+  disease_models_final_6d[[nm]] <- fit
+  reduction_log[[nm]] <- tibble::tibble(
+    model = nm, removed_component = paste(dropped, collapse = "; "),
+    nobs = nobs(fit), singular_full = lme4::isSingular(full_fit),
+    singular_reduced = lme4::isSingular(fit),
+    AIC_full = AIC(full_fit), AIC_reduced = AIC(fit),
+    delta_AIC = AIC(fit) - AIC(full_fit),
+    logLik_difference = as.numeric(logLik(fit) - logLik(full_fit)))
+}
+singularity_audit_6c <- dplyr::bind_rows(reduction_log)
+print(singularity_audit_6c, n = Inf, width = Inf)
+export_table(singularity_audit_6c, "disease_singularity_sensitivity_diagnostics.csv")
+if (any(singularity_audit_6c$singular_reduced))
+  warning("A selected disease model remains singular; review before reporting.")
+
+get_disease_tests <- function(fit, name) {
+  stats::anova(fit, type = 3, ddf = "Satterthwaite") %>%
+    as.data.frame() %>% tibble::rownames_to_column("term") %>%
+    tibble::as_tibble() %>% dplyr::transmute(model = name, term, NumDF, DenDF,
+      F_value = `F value`, p_value = `Pr(>F)`)
+}
+disease_tests_final <- dplyr::bind_rows(lapply(names(disease_models_final_6d),
+  function(nm) get_disease_tests(disease_models_final_6d[[nm]], nm)))
+disease_coefficients_final <- dplyr::bind_rows(lapply(names(disease_models_final_6d),
+  function(nm) coef(summary(disease_models_final_6d[[nm]])) %>%
+    as.data.frame() %>% tibble::rownames_to_column("term") %>%
+    tibble::as_tibble() %>% dplyr::mutate(model = nm, .before = 1)))
+singularity_tests_6c <- dplyr::inner_join(
+  disease_tests_5b, disease_tests_final, by = c("model","term"),
+  suffix = c("_full","_final"))
+print(disease_tests_final, n = Inf, width = Inf)
+export_table(singularity_tests_6c, "disease_singularity_sensitivity_tests.csv")
+export_table(disease_tests_final, "disease_model_fixed_effect_tests_FINAL.csv")
+export_table(disease_coefficients_final, "disease_model_coefficients_FINAL.csv")
+
+# Same-row pH LRT only when selected random-effect structures match.
+# The full-structure pH comparisons are retained above as sensitivity outputs.
+for (endpoint in c("RDX","FDX")) {
+  f0 <- disease_models_final_6d[[paste0(endpoint, "_matched_noph")]]
+  f1 <- disease_models_final_6d[[paste0(endpoint, "_matched_ph")]]
+  if (identical(names(lme4::getME(f0,"cnms")), names(lme4::getME(f1,"cnms"))) &&
+      identical(rownames(model.frame(f0)), rownames(model.frame(f1)))) {
+    cat("\n", endpoint, ": selected same-row pH comparison\n")
+    print(stats::anova(f0, f1, refit = FALSE))
+  } else {
+    cat("\n", endpoint, ": selected structures differ; do not attribute their LRT to pH alone.\n")
+  }
+}
+```
+
+```{r disease-final-emmeans}
+disease_emm_objects_final_6d <- list(
+  extract_disease_emm_5c(disease_models_final_6d$RDX_expanded,
+    df_rdx_5a, "RDX_expanded", ~ product | sds_tol, "Product"),
+  extract_disease_emm_5c(disease_models_final_6d$RDX_matched_ph,
+    df_rdx_ph_5a, "RDX_matched_ph", ~ product | sds_tol, "Product"),
+  extract_disease_emm_5c(disease_models_final_6d$FDX_expanded,
+    df_fdx_5a, "FDX_expanded", ~ product, "Product"),
+  extract_disease_emm_5c(disease_models_final_6d$FDX_matched_ph,
+    df_fdx_ph_5a, "FDX_matched_ph", ~ product, "Product"),
+  extract_disease_emm_5c(disease_models_final_6d$FDX_expanded,
+    df_fdx_5a, "FDX_expanded", ~ sds_tol, "SDS tolerance"),
+  extract_disease_emm_5c(disease_models_final_6d$FDX_matched_ph,
+    df_fdx_ph_5a, "FDX_matched_ph", ~ sds_tol, "SDS tolerance"))
+disease_emm_final_6d <- dplyr::bind_rows(lapply(disease_emm_objects_final_6d, `[[`, "emm"))
+disease_pairwise_final_6d <- dplyr::bind_rows(lapply(disease_emm_objects_final_6d, `[[`, "contrasts"))
+print(disease_emm_final_6d, n = Inf, width = Inf)
+print(disease_pairwise_final_6d, n = Inf, width = Inf)
+export_table(disease_emm_final_6d, "disease_EMMs_FINAL.csv")
+export_table(disease_pairwise_final_6d, "disease_pairwise_contrasts_FINAL.csv")
+```
+
+```{r checkpoint-before-gams}
+# Only newly fitted, corrected objects; no automatic loading of prior fits.
+saveRDS(list(decision_models = models_4a, disease_models = disease_models_final_6d,
+  yield_models = yield_models_5d, loyo = loyo_diagnostics_4c,
+  data_md5 = unname(tools::md5sum(data_path))),
+  file.path(cache_dir, "corrected_LMM_checkpoint.rds"))
+```
+
+# Continuous yield-response models
+
+The following chunks retain the unblocked and blocked tensor-product GAMs. Each fit is run once; k=7 checks the unblocked basis sensitivity. Pointwise treatment contrasts use matched supported profiles.
+
+```{r gam-k5}
+# -----------------------------
+# 3W. Continuous treatment-response model
+# -----------------------------
+
+df_continuous_3w <- df_decision_noph %>%
+  dplyr::mutate(
+    product = droplevels(factor(product)),
+    sds_tol = droplevels(factor(sds_tol)),
+    siteyear = droplevels(factor(siteyear)),
+    exp_siteyear = droplevels(factor(exp_siteyear))
+  )
+
+# Verify corrected analytical population
+stopifnot(
+  nrow(df_continuous_3w) == 2609L,
+  nrow(df_continuous_3w) == nrow(df_decision_noph),
+  all(is.finite(df_continuous_3w$log10_fv)),
+  all(is.finite(df_continuous_3w$log10_scn))
+)
+
+# Product-specific continuous response surfaces
+m_yield_continuous_3w <- mgcv::gam(
+  yield_kgha ~
+    product * sds_tol +
+    te(
+      log10_fv,
+      log10_scn,
+      by = product,
+      k = c(5, 5)
+    ) +
+    s(siteyear, bs = "re") +
+    s(exp_siteyear, bs = "re"),
+  data = df_continuous_3w,
+  family = gaussian(),
+  method = "REML",
+  na.action = na.fail
+)
+
+# Model summary
+cat("\nContinuous decision model:\n")
+print(summary(m_yield_continuous_3w))
+
+# Model dimensions and convergence
+cat("\nModel diagnostics:\n")
+
+tibble::tibble(
+  n_records = stats::nobs(m_yield_continuous_3w),
+  n_siteyears = dplyr::n_distinct(
+    df_continuous_3w$siteyear
+  ),
+  n_exp_siteyears = dplyr::n_distinct(
+    df_continuous_3w$exp_siteyear
+  ),
+  converged = m_yield_continuous_3w$converged,
+  adjusted_r2 = summary(m_yield_continuous_3w)$r.sq,
+  deviance_explained = summary(m_yield_continuous_3w)$dev.expl
+) %>%
+  print(width = Inf)
+
+# Smoothness and residual diagnostics
+mgcv::gam.check(m_yield_continuous_3w)
+```
+
+```{r gam-k7-sensitivity}
+# Increase basis dimensions without changing model structure
+m_yield_continuous_k7 <- update(
+  m_yield_continuous_3w,
+  formula = yield_kgha ~
+    product * sds_tol +
+    te(
+      log10_fv,
+      log10_scn,
+      by = product,
+      k = c(7, 7)
+    ) +
+    s(siteyear, bs = "re") +
+    s(exp_siteyear, bs = "re")
+)
+
+# Compare continuous model fits
+models_3w <- list(
+  "k = 5" = m_yield_continuous_3w,
+  "k = 7" = m_yield_continuous_k7
+)
+
+basis_comparison_3w <- dplyr::bind_rows(
+  lapply(names(models_3w), function(nm) {
+
+    fit <- models_3w[[nm]]
+
+    tibble::tibble(
+      model = nm,
+      nobs = stats::nobs(fit),
+      converged = fit$converged,
+      AIC = stats::AIC(fit),
+      adjusted_r2 = summary(fit)$r.sq,
+      deviance_explained = summary(fit)$dev.expl
+    )
+  })
+)
+
+print(basis_comparison_3w, width = Inf)
+
+cat("\nExpanded-basis smooth terms:\n")
+print(summary(m_yield_continuous_k7)$s.table)
+
+mgcv::gam.check(m_yield_continuous_k7)
+```
+
+```{r continuous-supported-contrasts}
+# Identify matched pathogen profiles within experimental replicates
+support_3x <- df_continuous_3w %>%
+  dplyr::group_by(
+    siteyear, exp_siteyear, rep, sds_tol,
+    ratio_fvfg_dnang, scn_count_rep,
+    log10_fv, log10_scn,
+    fv_level, scn_level
+  ) %>%
+  dplyr::summarise(
+    Base = any(product == "Base"),
+    ILEVO = any(product == "ILEVO"),
+    Saltro = any(product == "Saltro"),
+    .groups = "drop"
+  ) %>%
+  dplyr::filter(Base) %>%
+  tidyr::pivot_longer(
+    cols = c(ILEVO, Saltro),
+    names_to = "treatment",
+    values_to = "paired"
+  ) %>%
+  dplyr::filter(paired)
+
+# Summarize independent environmental support
+support_summary_3x <- support_3x %>%
+  dplyr::group_by(treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_matched_profiles = dplyr::n(),
+    n_siteyears = dplyr::n_distinct(siteyear),
+    n_exp_siteyears = dplyr::n_distinct(exp_siteyear),
+    .groups = "drop"
+  )
+
+print(support_summary_3x, width = Inf)
+
+# Collapse identical prediction profiles
+grid_3x <- support_3x %>%
+  dplyr::group_by(
+    treatment, sds_tol,
+    ratio_fvfg_dnang, scn_count_rep,
+    log10_fv, log10_scn,
+    fv_level, scn_level
+  ) %>%
+  dplyr::summarise(
+    n_siteyears = dplyr::n_distinct(siteyear),
+    n_exp_siteyears = dplyr::n_distinct(exp_siteyear),
+    .groups = "drop"
+  )
+
+cat("\nUnique supported prediction profiles:",
+    nrow(grid_3x), "\n")
+
+fit_3x <- m_yield_continuous_3w
+
+# Construct identical prediction populations
+# differing only in product identity
+new_base_3x <- grid_3x %>%
+  dplyr::mutate(
+    product = factor(
+      "Base",
+      levels = levels(df_continuous_3w$product)
+    ),
+    siteyear = df_continuous_3w$siteyear[1],
+    exp_siteyear = df_continuous_3w$exp_siteyear[1]
+  )
+
+new_treated_3x <- new_base_3x %>%
+  dplyr::mutate(
+    product = factor(
+      treatment,
+      levels = levels(df_continuous_3w$product)
+    )
+  )
+
+# Prediction matrices
+X_base_3x <- predict(
+  fit_3x,
+  newdata = new_base_3x,
+  type = "lpmatrix"
+)
+
+X_treated_3x <- predict(
+  fit_3x,
+  newdata = new_treated_3x,
+  type = "lpmatrix"
+)
+
+# Direct treatment contrast matrix
+# Identical random-effect contributions cancel
+L_3x <- X_treated_3x - X_base_3x
+
+# Coefficient covariance, including approximate
+# smoothing-parameter uncertainty
+V_3x <- stats::vcov(
+  fit_3x,
+  unconditional = TRUE
+)
+
+# Provisional economic benchmark
+break_even_3x <- treatment_cost / soybean_price
+
+continuous_contrasts_3x <- grid_3x %>%
+  dplyr::mutate(
+    yield_gain = as.numeric(L_3x %*% coef(fit_3x)),
+
+    SE = sqrt(pmax(
+      rowSums((L_3x %*% V_3x) * L_3x),
+      0
+    )),
+
+    lower_CL = yield_gain - qnorm(0.975) * SE,
+    upper_CL = yield_gain + qnorm(0.975) * SE,
+
+    break_even = break_even_3x,
+
+    confidence_class = dplyr::case_when(
+      lower_CL > break_even ~ "Lower CI exceeds break-even",
+      lower_CL > 0 ~ "Positive gain; break-even uncertain",
+      yield_gain > break_even ~ "Predicted economic gain; uncertain",
+      TRUE ~ "Other"
+    )
+  )
+
+# Descriptive summary of continuous predictions
+continuous_contrasts_3x %>%
+  dplyr::group_by(treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_profiles = dplyr::n(),
+    min_gain = min(yield_gain),
+    median_gain = median(yield_gain),
+    max_gain = max(yield_gain),
+    n_positive_CL = sum(lower_CL > 0),
+    n_profitable_CL = sum(lower_CL > break_even),
+    .groups = "drop"
+  ) %>%
+  print(width = Inf)
+
+focal_continuous_3x <- continuous_contrasts_3x %>%
+  dplyr::filter(
+    as.character(fv_level) == "3-5",
+    as.character(scn_level) == "Low"
+  )
+
+focal_continuous_3x %>%
+  dplyr::group_by(treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_profiles = dplyr::n(),
+    mean_gain = mean(yield_gain),
+    median_gain = median(yield_gain),
+    min_gain = min(yield_gain),
+    max_gain = max(yield_gain),
+    n_positive_CL = sum(lower_CL > 0),
+    n_profitable_CL = sum(lower_CL > break_even),
+    .groups = "drop"
+  ) %>%
+  print(width = Inf)
+
+export_table(continuous_contrasts_3x, "continuous_unblocked_profiles.csv")
+```
+
+```{r continuous-unblocked-figures}
+# Prepare publication-oriented labels
+plot_data_3y <- continuous_contrasts_3x %>%
+  dplyr::mutate(
+    product_label = factor(
+      treatment,
+      levels = c("ILEVO", "Saltro"),
+      labels = c(
+        "Fluopyram (ILEVO)",
+        "Pydiflumetofen (Saltro)"
+      )
+    ),
+
+    tolerance_label = factor(
+      sds_tol,
+      levels = c("r", "s"),
+      labels = c("Partially resistant", "Susceptible")
+    )
+  )
+
+# Shared color limits for both panels
+gain_limits_3y <- range(
+  c(plot_data_3y$yield_gain,
+    plot_data_3y$lower_CL),
+  na.rm = TRUE
+)
+
+# Original-unit axis labels on transformed coordinates
+fv_ticks_3y <- c(0, 0.1, 1, 3, 5, 10, 30, 60)
+scn_ticks_3y <- c(0, 10, 100, 1000, 2000, 10000)
+
+make_contrast_plot_3y <- function(data, value, title) {
+
+  ggplot2::ggplot(
+    data,
+    ggplot2::aes(
+      x = log10_fv,
+      y = log10_scn,
+      fill = .data[[value]]
+    )
+  ) +
+
+    # Original candidate-window boundaries
+    ggplot2::geom_vline(
+      xintercept = log10(c(3, 5) + 0.001),
+      linetype = "dashed",
+      color = "grey45"
+    ) +
+
+    ggplot2::geom_hline(
+      yintercept = log10(2000 + 1),
+      linetype = "dashed",
+      color = "grey45"
+    ) +
+
+    # Predictions at observed matched pathogen profiles
+    ggplot2::geom_point(
+      shape = 21,
+      size = 2,
+      stroke = 0.15,
+      color = "grey30",
+      alpha = 0.85
+    ) +
+
+    ggplot2::facet_grid(
+      tolerance_label ~ product_label
+    ) +
+
+    ggplot2::scale_x_continuous(
+      breaks = log10(fv_ticks_3y + 0.001),
+      labels = fv_ticks_3y
+    ) +
+
+    ggplot2::scale_y_continuous(
+      breaks = log10(scn_ticks_3y + 1),
+      labels = scn_ticks_3y
+    ) +
+
+    ggplot2::scale_fill_gradient2(
+      low = "#B35806",
+      mid = "#F7F7F7",
+      high = "#2166AC",
+      midpoint = break_even_3x,
+      limits = gain_limits_3y,
+      name = expression(kg ~ ha^{-1})
+    ) +
+
+    ggplot2::labs(
+      title = title,
+      x = expression(
+        italic(F. ~ virguliforme) ~ DNA ~
+          (fg ~ ng^{-1})
+      ),
+      y = expression(
+        SCN ~ (eggs + J2 ~ 100 ~ cm^{-3})
+      )
+    ) +
+
+    ggplot2::theme_bw(base_size = 11) +
+
+    ggplot2::theme(
+      panel.grid.minor = ggplot2::element_blank(),
+      strip.background = ggplot2::element_blank(),
+      strip.text = ggplot2::element_text(face = "bold"),
+      legend.position = "bottom"
+    )
+}
+
+# A. Estimated yield gain
+p_gain_3y <- make_contrast_plot_3y(
+  plot_data_3y,
+  "yield_gain",
+  "Estimated yield gain relative to CB"
+)
+
+# B. Lower pointwise 95% confidence limit
+p_lower_3y <- make_contrast_plot_3y(
+  plot_data_3y,
+  "lower_CL",
+  "Lower 95% confidence limit of yield gain"
+)
+
+p_gain_3y
+p_lower_3y
+
+continuous_contrasts_3x %>%
+  dplyr::group_by(treatment, sds_tol) %>%
+  dplyr::slice_max(
+    yield_gain,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(
+    treatment, sds_tol,
+    ratio_fvfg_dnang, scn_count_rep,
+    fv_level, scn_level,
+    yield_gain, lower_CL, upper_CL
+  ) %>%
+  print(width = Inf)
+
+
+export_plot(p_gain_3y, "continuous_unblocked_gain.png", 8, 5)
+export_plot(p_lower_3y, "continuous_unblocked_lower_CL.png", 8, 5)
+```
+
+```{r continuous-supported-gradient}
+# Observed matched profiles under positive, low SCN pressure
+support_3z <- support_3x %>%
+  dplyr::filter(
+    scn_count_rep > 0,
+    scn_count_rep < 2000,
+    ratio_fvfg_dnang > 0
+  )
+
+# Reference SCN density, avoiding repeated weighting
+# of the same replicate-level soil composite
+scn_ref_3z <- support_3z %>%
+  dplyr::distinct(
+    siteyear, exp_siteyear, rep, scn_count_rep
+  ) %>%
+  dplyr::summarise(
+    median_scn = median(scn_count_rep)
+  ) %>%
+  dplyr::pull(median_scn)
+
+cat("Reference SCN density:", scn_ref_3z, "\n")
+
+# Continuous Fv prediction grid
+grid_3z <- tidyr::expand_grid(
+  treatment = c("ILEVO", "Saltro"),
+  sds_tol = levels(df_continuous_3w$sds_tol),
+  log10_fv = seq(
+    min(support_3z$log10_fv),
+    max(support_3z$log10_fv),
+    length.out = 200
+  )
+) %>%
+  dplyr::mutate(
+    log10_scn = log10(scn_ref_3z + 1),
+    fv = 10^log10_fv - 0.001
+  )
+
+# Require local observational support:
+# at least three geographic site-years with matched treatments
+# within approximately 1.5-fold Fv and twofold SCN neighborhoods
+grid_3z$n_local_siteyears <- vapply(
+  seq_len(nrow(grid_3z)),
+  function(i) {
+
+    d <- support_3z[
+      support_3z$treatment == grid_3z$treatment[i] &
+      as.character(support_3z$sds_tol) == grid_3z$sds_tol[i] &
+      abs(support_3z$log10_fv -
+            grid_3z$log10_fv[i]) <= log10(1.5) &
+      abs(support_3z$log10_scn -
+            grid_3z$log10_scn[i]) <= log10(2),
+    ]
+
+    dplyr::n_distinct(d$siteyear)
+  },
+  integer(1)
+)
+
+# Identify continuous supported segments
+grid_3z <- grid_3z %>%
+  dplyr::group_by(treatment, sds_tol) %>%
+  dplyr::arrange(log10_fv, .by_group = TRUE) %>%
+  dplyr::mutate(
+    supported = n_local_siteyears >= 3,
+    segment = cumsum(!supported)
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::filter(supported)
+
+# Construct paired prediction datasets
+base_3z <- grid_3z %>%
+  dplyr::mutate(
+    product = factor(
+      "Base",
+      levels = levels(df_continuous_3w$product)
+    ),
+    sds_tol = factor(
+      sds_tol,
+      levels = levels(df_continuous_3w$sds_tol)
+    ),
+    siteyear = df_continuous_3w$siteyear[1],
+    exp_siteyear = df_continuous_3w$exp_siteyear[1]
+  )
+
+treated_3z <- base_3z %>%
+  dplyr::mutate(
+    product = factor(
+      treatment,
+      levels = levels(df_continuous_3w$product)
+    )
+  )
+
+# Direct treatment contrast
+L_3z <- predict(
+  fit_3x, newdata = treated_3z, type = "lpmatrix"
+) -
+  predict(
+    fit_3x, newdata = base_3z, type = "lpmatrix"
+  )
+
+gradient_3z <- grid_3z %>%
+  dplyr::mutate(
+    yield_gain = as.numeric(L_3z %*% coef(fit_3x)),
+    SE = sqrt(pmax(
+      rowSums((L_3z %*% V_3x) * L_3z),
+      0
+    )),
+    lower_CL = yield_gain - qnorm(0.975) * SE,
+    upper_CL = yield_gain + qnorm(0.975) * SE,
+
+    product_label = factor(
+      treatment,
+      levels = c("ILEVO", "Saltro"),
+      labels = c("Fluopyram", "Pydiflumetofen")
+    ),
+
+    tolerance_label = factor(
+      sds_tol,
+      levels = c("r", "s"),
+      labels = c("Partially resistant", "Susceptible")
+    )
+  )
+
+# Continuous contrast figure
+p_gradient_3z <- ggplot2::ggplot(
+  gradient_3z,
+  ggplot2::aes(
+    x = fv,
+    y = yield_gain,
+    group = segment
+  )
+) +
+
+  # Original candidate Fv interval
+  ggplot2::annotate(
+    "rect",
+    xmin = 3, xmax = 5,
+    ymin = -Inf, ymax = Inf,
+    fill = "#DCE8CF",
+    alpha = 0.5
+  ) +
+
+  # Pointwise confidence bands
+  ggplot2::geom_ribbon(
+    ggplot2::aes(
+      ymin = lower_CL,
+      ymax = upper_CL
+    ),
+    fill = "#7895AE",
+    alpha = 0.35
+  ) +
+
+  ggplot2::geom_line(
+    color = "#244D70",
+    linewidth = 0.9
+  ) +
+
+  # Zero treatment effect
+  ggplot2::geom_hline(
+    yintercept = 0,
+    color = "grey35"
+  ) +
+
+  # Economic break-even
+  ggplot2::geom_hline(
+    yintercept = break_even_3x,
+    linetype = "dashed",
+    color = "#B35806"
+  ) +
+
+  ggplot2::facet_grid(
+    tolerance_label ~ product_label
+  ) +
+
+  ggplot2::scale_x_log10(
+    breaks = c(0.01, 0.1, 1, 3, 5, 10, 30, 60)
+  ) +
+
+  ggplot2::labs(
+    x = expression(
+      italic(F. ~ virguliforme) ~ DNA ~ (fg ~ ng^{-1})
+    ),
+    y = expression(
+      Yield ~ gain ~ relative ~ to ~ CB ~ (kg ~ ha^{-1})
+    ),
+    subtitle = paste(
+      "SCN held at",
+      round(scn_ref_3z),
+      "eggs + J2 per 100 cm³ soil"
+    ),
+    caption = paste(
+      "Shaded green region: original candidate window.",
+      "Dashed line: economic break-even.",
+      "Ribbons: pointwise 95% confidence intervals."
+    )
+  ) +
+
+  ggplot2::theme_bw(base_size = 11) +
+
+  ggplot2::theme(
+    strip.background = ggplot2::element_blank(),
+    strip.text = ggplot2::element_text(face = "bold"),
+    panel.grid.minor = ggplot2::element_blank()
+  )
+
+p_gradient_3z
+
+export_plot(p_gradient_3z, "continuous_unblocked_gradient.png", 8, 5)
+```
+
+```{r gam-blocked}
+# -----------------------------
+# 4B. Blocked continuous GAM
+# -----------------------------
+
+df_continuous_block_4b <- df_continuous_3w %>%
+  dplyr::mutate(
+    rep_exp_siteyear = interaction(
+      exp_siteyear, rep, drop = TRUE
+    )
+  )
+
+m_yield_continuous_block_4b <- mgcv::gam(
+  yield_kgha ~
+    product * sds_tol +
+    te(
+      log10_fv,
+      log10_scn,
+      by = product,
+      k = c(5, 5)
+    ) +
+    s(siteyear, bs = "re") +
+    s(exp_siteyear, bs = "re") +
+    s(rep_exp_siteyear, bs = "re"),
+  data = df_continuous_block_4b,
+  family = gaussian(),
+  method = "REML",
+  na.action = na.fail
+)
+
+# Compare blocked and unblocked continuous models
+AIC(
+  m_yield_continuous_3w,
+  m_yield_continuous_block_4b
+)
+
+print(summary(m_yield_continuous_block_4b))
+
+mgcv::gam.vcomp(m_yield_continuous_block_4b)
+
+# Reuse the empirically supported prediction profiles from 3X
+new_base_4b <- new_base_3x %>%
+  dplyr::mutate(
+    rep_exp_siteyear =
+      df_continuous_block_4b$rep_exp_siteyear[1]
+  )
+
+new_treated_4b <- new_treated_3x %>%
+  dplyr::mutate(
+    rep_exp_siteyear =
+      df_continuous_block_4b$rep_exp_siteyear[1]
+  )
+
+# Direct contrast matrix
+L_4b <- predict(
+  m_yield_continuous_block_4b,
+  newdata = new_treated_4b,
+  type = "lpmatrix"
+) -
+  predict(
+    m_yield_continuous_block_4b,
+    newdata = new_base_4b,
+    type = "lpmatrix"
+  )
+
+V_4b <- stats::vcov(
+  m_yield_continuous_block_4b,
+  unconditional = TRUE
+)
+
+continuous_contrasts_4b <- grid_3x %>%
+  dplyr::mutate(
+    yield_gain = as.numeric(
+      L_4b %*% coef(m_yield_continuous_block_4b)
+    ),
+
+    SE = sqrt(pmax(
+      rowSums((L_4b %*% V_4b) * L_4b),
+      0
+    )),
+
+    lower_CL = yield_gain - qnorm(0.975) * SE,
+    upper_CL = yield_gain + qnorm(0.975) * SE
+  )
+
+# Compare blocked and unblocked continuous predictions
+dplyr::bind_rows(
+  continuous_contrasts_3x %>%
+    dplyr::mutate(model = "Without blocking"),
+
+  continuous_contrasts_4b %>%
+    dplyr::mutate(model = "With blocking")
+) %>%
+  dplyr::filter(
+    as.character(fv_level) == "3-5",
+    as.character(scn_level) == "Low"
+  ) %>%
+  dplyr::group_by(model, treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_profiles = dplyr::n(),
+    median_gain = median(yield_gain),
+    min_gain = min(yield_gain),
+    max_gain = max(yield_gain),
+    n_positive_CL = sum(lower_CL > 0),
+    n_profitable_CL = sum(lower_CL > break_even_3x),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf, width = Inf)
+
+export_table(continuous_contrasts_4b, "continuous_blocked_profiles.csv")
+```
+
+# Partial budget analysis
+
+```{r economics}
+# -----------------------------
+# 4E. Economic interpretation
+# -----------------------------
+
+soybean_price_4e <- soybean_price
+treatment_cost_4e <- treatment_cost
+
+break_even_4e <- treatment_cost_4e / soybean_price_4e
+
+cat(
+  "\nEconomic break-even yield gain:",
+  round(break_even_4e, 2),
+  "kg/ha\n"
+)
+
+# Categorical model: original candidate window
+economic_categorical_4e <- sensitivity_focal_4d %>%
+  dplyr::filter(scenario == "Original") %>%
+  dplyr::mutate(
+    net_return = yield_gain * soybean_price_4e -
+      treatment_cost_4e,
+
+    net_lower_CL = gain_lower_CL * soybean_price_4e -
+      treatment_cost_4e,
+
+    net_upper_CL = gain_upper_CL * soybean_price_4e -
+      treatment_cost_4e,
+
+    positive_net_CL = net_lower_CL > 0
+  )
+
+cat("\nCategorical model economic estimates:\n")
+
+print(
+  economic_categorical_4e,
+  n = Inf,
+  width = Inf
+)
+
+# Continuous model: empirically supported profiles
+economic_continuous_4e <- continuous_contrasts_4b %>%
+  dplyr::mutate(
+    net_return = yield_gain * soybean_price_4e -
+      treatment_cost_4e,
+
+    net_lower_CL = lower_CL * soybean_price_4e -
+      treatment_cost_4e,
+
+    net_upper_CL = upper_CL * soybean_price_4e -
+      treatment_cost_4e
+  )
+
+economic_continuous_summary_4e <-
+  economic_continuous_4e %>%
+  dplyr::filter(
+    as.character(fv_level) == "3-5",
+    as.character(scn_level) == "Low"
+  ) %>%
+  dplyr::group_by(treatment, sds_tol) %>%
+  dplyr::summarise(
+    n_profiles = dplyr::n(),
+    median_net_return = median(net_return),
+    min_net_return = min(net_return),
+    max_net_return = max(net_return),
+    n_positive_net = sum(net_return > 0),
+    n_positive_net_CL = sum(net_lower_CL > 0),
+    pct_positive_net_CL = 100 * mean(net_lower_CL > 0),
+    .groups = "drop"
+  )
+
+cat("\nContinuous model economic estimates:\n")
+
+print(
+  economic_continuous_summary_4e,
+  n = Inf,
+  width = Inf
+)
+
+# Archive final decision-window outputs
+export_table(
+  economic_categorical_4e,
+  "decision_economics_categorical.csv"
+)
+
+export_table(
+  economic_continuous_4e,
+  "decision_economics_continuous_profiles.csv"
+)
+
+export_table(
+  economic_continuous_summary_4e,
+  "decision_economics_continuous_summary.csv"
+)
+
+export_table(
+  loyo_performance_4c,
+  "decision_LOYO_overall_performance.csv"
+)
+
+export_table(
+  loyo_focal_performance_4c,
+  "decision_LOYO_focal_performance.csv"
+)
+
+export_table(
+  loyo_focal_year_4c,
+  "decision_LOYO_annual_focal_responses.csv"
+)
+
+export_table(
+  sensitivity_summary_4d,
+  "decision_cutoff_sensitivity_summary.csv"
+)
+```
+
+# Final model diagnostics and registry
+
+```{r selected-model-diagnostics}
+# -----------------------------
+# 6A. Final Gaussian model diagnostics
+# -----------------------------
+
+final_models_6a <- list(
+  RDX_expanded = disease_models_final_6d$RDX_expanded,
+  RDX_matched_ph = disease_models_final_6d$RDX_matched_ph,
+  FDX_expanded = disease_models_final_6d$FDX_expanded,
+  FDX_matched_ph = disease_models_final_6d$FDX_matched_ph,
+  Yield_expanded = m_yield_expanded_5d,
+  Yield_disease_conditioned = m_yield_indices_5d,
+  Yield_disease_conditioned_ph = m_yield_indices_ph_5d,
+  Decision_ph_blocked = m_decision_ph_block_4a,
+  Decision_expanded_blocked = m_decision_expanded_block_4a,
+  Decision_continuous_blocked = m_yield_continuous_block_4b
+)
+
+write_model_diagnostics_6a <- function(models, filename) {
+
+  grDevices::pdf(
+    filename,
+    width = 10,
+    height = 5.5,
+    onefile = TRUE
+  )
+
+  on.exit(grDevices::dev.off(), add = TRUE)
+
+  for (nm in names(models)) {
+
+    fit <- models[[nm]]
+
+    res <- stats::residuals(
+      fit,
+      type = "response"
+    )
+
+    fitted_values <- stats::fitted(fit)
+
+    residual_sd <- if (inherits(fit, "gam")) {
+      sqrt(summary(fit)$scale)
+    } else {
+      stats::sigma(fit)
+    }
+
+    std_res <- res / residual_sd
+
+    par(
+      mfrow = c(1, 2),
+      mar = c(4, 4, 3, 1),
+      oma = c(0, 0, 2, 0)
+    )
+
+    plot(
+      fitted_values,
+      std_res,
+      pch = 16,
+      cex = 0.6,
+      col = grDevices::adjustcolor(
+        "black",
+        alpha.f = 0.25
+      ),
+      xlab = "Fitted values",
+      ylab = "Scaled residuals",
+      main = "Residuals vs. fitted"
+    )
+
+    abline(h = 0, col = "firebrick", lty = 2)
+
+    qqnorm(
+      std_res,
+      pch = 16,
+      cex = 0.6,
+      main = "Normal Q-Q plot"
+    )
+
+    qqline(std_res, col = "firebrick")
+
+    mtext(
+      nm,
+      outer = TRUE,
+      font = 2,
+      cex = 1.1
+    )
+  }
+}
+
+write_model_diagnostics_6a(
+  final_models_6a,
+  file.path(
+    fig_dir,
+    "REV1_selected_model_diagnostics.pdf"
+  )
+)
+
+# -----------------------------
+# 6B. Final blocked GAM checks
+# -----------------------------
+
+set.seed(20261021)
+
+mgcv::gam.check(
+  m_yield_continuous_block_4b
+)
+
+
+final_models_6d <- final_models_6a
+```
+
+```{r final-model-registry}
+# Complete registry of the principal fitted LMM/GAM and matched sensitivity models.
+registry_models <- c(
+  stats::setNames(disease_models_final_6d, paste0("Disease_", names(disease_models_final_6d))),
+  stats::setNames(yield_models_5d, paste0("Yield_", names(yield_models_5d))),
+  list(Categorical_ph = m_yield_decision,
+    Categorical_matched_noph = m_yield_noph_matched,
+    Categorical_expanded = m_yield_noph_expanded,
+    Categorical_ph_blocked = m_decision_ph_block_4a,
+    Categorical_expanded_blocked = m_decision_expanded_block_4a,
+    GAM_unblocked_k5 = m_yield_continuous_3w,
+    GAM_unblocked_k7 = m_yield_continuous_k7,
+    GAM_blocked_k5 = m_yield_continuous_block_4b))
+registry_data <- c(
+  stats::setNames(list(df_rdx_5a, df_rdx_ph_5a, df_rdx_ph_5a, df_rdx_drw_ph_5a,
+                      df_fdx_5a, df_fdx_ph_5a, df_fdx_ph_5a),
+                  paste0("Disease_", names(disease_models_final_6d))),
+  stats::setNames(list(df_yield_5d, df_yield_indices_5d, df_yield_indices_5d,
+                      df_yield_indices_ph_5d, df_yield_indices_ph_5d),
+                  paste0("Yield_", names(yield_models_5d))),
+  list(Categorical_ph = df, Categorical_matched_noph = df_decision_matched,
+    Categorical_expanded = df_decision_noph,
+    Categorical_ph_blocked = df_block_ph_4a,
+    Categorical_expanded_blocked = df_block_expanded_4a,
+    GAM_unblocked_k5 = df_continuous_3w,
+    GAM_unblocked_k7 = df_continuous_3w,
+    GAM_blocked_k5 = df_continuous_block_4b))
+stopifnot(identical(names(registry_models), names(registry_data)))
+final_model_registry <- dplyr::bind_rows(lapply(names(registry_models), function(nm) {
+  fit <- registry_models[[nm]]
+  dat <- registry_data[[nm]]
+  stopifnot(nrow(dat) == stats::nobs(fit))
+  is_gam <- inherits(fit, "gam")
+  population_audit(dat, nm) %>% dplyr::mutate(
+    model_formula = paste(deparse(formula(fit)), collapse = " "),
+    response = all.vars(formula(fit))[1],
+    fit_method = if (is_gam) "REML" else "ML",
+    AIC = stats::AIC(fit),
+    singular = if (is_gam) NA else lme4::isSingular(fit),
+    dropped_coefficients = if (is_gam) NA_integer_ else
+      length(attr(lme4::getME(fit,"X"), "col.dropped")),
+    converged_GAM = if (is_gam) isTRUE(fit$converged) else NA,
+    estimand = dplyr::case_when(
+      grepl("^Disease_", nm) ~ "Conditional log1p disease index; back-transformed log-scale marginal means",
+      grepl("^Categorical_", nm) ~ "Yield treatment contrast within pathogen class and cultivar tolerance",
+      grepl("^GAM_", nm) ~ "Continuous yield treatment contrast at supported pathogen profiles",
+      TRUE ~ "Yield treatment contrast, conditional on specified covariates")
+  )
+}))
+print(final_model_registry, n = Inf, width = Inf)
+export_table(final_model_registry, "final_model_registry.csv")
+```
+
+# Checkpoint
+
+Extraction-level reproducibility, descriptive correlation/PCA regeneration and CB-period sensitivity are separate pending analyses; no final extraction-performance or assay-accuracy claims are produced by this file. Retain the original candidate thresholds for evaluation, regardless of whether the corrected estimates support them.
+
+```{r save-executed-checkpoint}
+capture.output(sessionInfo(), file = file.path(output_root, "SDS_REV1_corrected_sessionInfo.txt"))
+save(list = ls(envir = environment(), all.names = TRUE),
+     envir = environment(),
+     file = file.path(output_root, "SDS_REV1_normalization_corrected_executed.RData"))
+cat("Successfully reached end of corrected pipeline. Outputs:", output_root, "\n")
+```
+

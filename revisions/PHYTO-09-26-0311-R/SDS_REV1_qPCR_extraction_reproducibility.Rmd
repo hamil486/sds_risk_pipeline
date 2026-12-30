@@ -1,0 +1,472 @@
+---
+title: "SDS REV1: extraction-level qPCR reproducibility"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_root: "."
+  lab_dir: "./qPCR"
+  include_2024: true
+  qpcr_2024_order: "alternating"
+  dsdna_2024_order_verified: true
+---
+
+This is a standalone reviewer-response analysis. It reads the final curated,
+normalization-corrected plot table exported by REV1 and the archival molecular
+files. It does not modify the original data, recalculate the manuscript's
+block-level ratios, or refit any yield or disease model. Each soil composite is
+counted once. The analysis quantifies combined extraction and qPCR variability;
+it does not estimate analytical accuracy or establish an experimental LOD/LOQ.
+
+The analysis uses 2020–2023 archival extraction IDs plus the subset of 2024
+soil composites with recovered qPCR and Quant-iT files. On 2026-12-22 the author
+verified technical pairing in alternating reaction-row order (1,2,1,2), also
+providing the plate layout for rh1053-rh1069, and confirmed correspondence
+with the Quant-iT concentration order. The 2024 section is therefore enabled;
+only the two recovered qPCR plates are covered.
+
+# 1. Paths and preflight
+
+Put the four `fullYYYYqPCRdata_noctrls.csv` files in the directory given by
+`lab_dir`, or change that parameter to their actual directory. If they are in
+the project root, change `lab_dir` accordingly. When running chunks manually
+rather than knitting, the defaults below are used. For the optional 2024
+analysis, put both qPCR CSVs and both March 2025 Quant-iT workbooks in the same
+laboratory directory.
+
+```{r setup, message=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE)
+if (!exists("params")) {
+  params <- list(
+    project_root = Sys.getenv("SDS_PROJECT_ROOT", unset = getwd()),
+    lab_dir = Sys.getenv("SDS_LAB_DIR", unset = file.path(getwd(), "qPCR")),
+    include_2024 = TRUE,
+    qpcr_2024_order = "alternating",
+    dsdna_2024_order_verified = TRUE
+  )
+}
+req <- c("readr", "dplyr", "tidyr", "purrr", "janitor", "ggplot2", "scales")
+if (isTRUE(params$include_2024)) req <- c(req, "readxl")
+missing_pkgs <- req[!vapply(req, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs)) stop("Install packages: ", paste(missing_pkgs, collapse=", "))
+invisible(lapply(req, library, character.only = TRUE))
+
+project_root <- params$project_root
+lab_dir <- params$lab_dir
+curated_path <- file.path(project_root, "outputs",
+  "revision_1_normalization_corrected", "tables",
+  "curated_plot_data_normalized.csv")
+annual_paths <- setNames(file.path(lab_dir,
+  paste0("full", 2020:2023, "qPCRdata_noctrls.csv")), 2020:2023)
+out_dir <- file.path(project_root, "outputs",
+  "revision_1_normalization_corrected", "qpcr_reproducibility")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+paths <- c(curated_path, unname(annual_paths))
+if (any(!file.exists(paths))) stop("Missing files:\n",
+  paste(paths[!file.exists(paths)], collapse="\n"))
+save_table <- function(x, filename)
+  readr::write_csv(x, file.path(out_dir, filename), na = "")
+# Absolute + relative tolerance permits precision lost in stored decimal exports,
+# but requires a unique match on BOTH independent quantities.
+close_num <- function(a, b) is.finite(a) & is.finite(b) &
+  abs(a - b) <= (1e-7 + 2e-6 * abs(b))
+classify_fv <- function(x) case_when(
+  is.na(x) ~ NA_character_, x == 0 ~ "0",
+  x > 0 & x < 1 ~ "0-1", x >= 1 & x < 3 ~ "1-3",
+  x >= 3 & x < 5 ~ "3-5", x >= 5 ~ ">=5")
+in_window <- function(x) x >= 3 & x < 5
+low_scn <- function(x) !is.na(x) & x > 0 & x < 2000
+med <- function(x) if (all(is.na(x))) NA_real_ else median(x, na.rm = TRUE)
+qt <- function(x, p) if (all(is.na(x))) NA_real_ else
+  as.numeric(quantile(x, p, na.rm = TRUE, names = FALSE))
+```
+
+# 2. Freeze the manuscript comparison population
+
+```{r curated-profiles}
+plots <- readr::read_csv(curated_path, show_col_types=FALSE,
+  col_types=readr::cols(exp=readr::col_character())) %>% janitor::clean_names()
+stopifnot(nrow(plots) == 2907L, nrow(readr::problems(plots)) == 0L)
+profiles <- plots %>%
+  distinct(state, year, location, exp, rep, scn_count_rep,
+    mean_sq_fg, total_dna_ng, ratio_fvfg_dnang) %>%
+  mutate(profile_id = paste(year, state, location, exp, rep, sep="|"),
+    year=as.integer(year),
+    fv_class = classify_fv(ratio_fvfg_dnang),
+    reference_window = in_window(ratio_fvfg_dnang),
+    low_scn = low_scn(scn_count_rep))
+stopifnot(nrow(profiles) == 588L, !anyDuplicated(profiles$profile_id))
+measured <- profiles %>% filter(is.finite(ratio_fvfg_dnang))
+stopifnot(nrow(measured) == 577L,
+  sum(measured$year <= 2023) == 513L,
+  all(measured$ratio_fvfg_dnang >= 0),
+  all(measured$total_dna_ng > 0),
+  all(measured$mean_sq_fg >= 0))
+stopifnot(all(close_num(measured$ratio_fvfg_dnang,
+  measured$mean_sq_fg / (measured$total_dna_ng *
+    if_else(measured$year == 2024L, 1, 2)))))
+print(profiles %>% group_by(year) %>% summarise(
+  n_composites=n(), n_measured=sum(is.finite(ratio_fvfg_dnang)),
+  .groups="drop"), n=Inf)
+```
+
+# 3. Import raw reaction-level files
+
+The archival SQ values from 2020–2023 are already master-curve estimates in
+fg per reaction. dsDNA concentration is in ng per microliter. The qPCR input
+volume is 2 microliters. For sample-level matching, nondetections in these
+four annual exports are treated as zero, consistent with the archived
+sample-level SQ means. Detected quantities below the published LOD/LOQ are
+retained, but flagged separately. No recalibration or rounding at 3/5 is
+performed.
+
+```{r raw-reactions}
+read_annual <- function(path, y) {
+  x <- readr::read_csv(path, show_col_types=FALSE,
+    col_types=readr::cols(.default=readr::col_character()),
+    na=c("", "NA", "."), name_repair="unique") %>% janitor::clean_names()
+  need <- c("sample","biological_set_name","replicate","cq",
+    "sq_std_fg","total_dna_ng")
+  stopifnot(all(need %in% names(x)), nrow(readr::problems(x)) == 0L)
+  x <- x %>% filter(grepl("^[0-9]+$", sample)) %>%
+    transmute(year=as.integer(y), sample, lab_site=biological_set_name,
+      lab_key=paste(year,sample,lab_site,sep="|"),
+      extraction_id=replicate,
+      cq=readr::parse_double(cq),
+      sq_fg_rxn=readr::parse_double(sq_std_fg),
+      dna_ng_ul=readr::parse_double(total_dna_ng),
+      source_file=basename(path),
+      source_unit="fg/reaction")
+  stopifnot(all(is.na(x$cq) == is.na(x$sq_fg_rxn)),
+    all(x$sq_fg_rxn > 0, na.rm=TRUE))
+  x
+}
+wells <- purrr::map2_dfr(unname(annual_paths), 2020:2023, read_annual)
+lab_summary <- wells %>% group_by(year, sample, lab_site, lab_key) %>%
+  summarise(n_wells=n(),
+    mean_sq_source=mean(coalesce(sq_fg_rxn, 0)),
+    mean_dna_source=mean(dna_ng_ul, na.rm=TRUE),
+    .groups="drop")
+print(lab_summary %>% count(year, name="n_lab_samples"), n=Inf)
+```
+
+# 4. Unique quantitative crosswalk (2020–2023)
+
+Laboratory site labels and manuscript site labels differ in some years.
+Linkage therefore requires a unique match within year on both the archived
+mean SQ and the archived mean dsDNA concentration. The crosswalk retains
+both labels for manual verification. Nonunique, missing or inconsistent
+links are not forced. These are quantitative record matches, not an
+independent field-to-laboratory identifier crosswalk.
+
+```{r match-profile-crosswalk}
+p <- measured %>% filter(year <= 2023L)
+crosswalk <- purrr::map_dfr(seq_len(nrow(p)), function(i) {
+  x <- p[i,]
+  t <- lab_summary %>%
+    filter(year == x$year,
+      close_num(mean_sq_source, x$mean_sq_fg),
+      close_num(mean_dna_source, x$total_dna_ng))
+  tibble(profile_id=x$profile_id,
+    n_matches=nrow(t),
+    candidates=paste(t$lab_key, collapse="; "),
+    lab_key=if (nrow(t)==1L) t$lab_key else NA_character_)
+})
+stopifnot(!anyDuplicated(na.omit(crosswalk$lab_key)))
+match_audit <- p %>% left_join(crosswalk, by="profile_id") %>%
+  left_join(lab_summary, by=c("year","lab_key"))
+```
+
+# 5. Author-verified 2024 plate assignments
+
+Two qPCR exports contain four consecutive rows per sample but lack extraction
+IDs. The Quant-iT workbooks contain paired concentrations; some sample labels
+were corrupted by spreadsheet autofill. For these plates, match both
+independent sample-mean quantities to the manuscript profile and keep the
+original workbook row references. The author confirmed the alternating arrangement (1,2,1,2) and that the
+first Quant-iT concentration corresponds to extraction 1. The verified defaults
+are `include_2024: true`, `qpcr_2024_order: "alternating"`, and
+`dsdna_2024_order_verified: true`. Set `include_2024: false` to reproduce
+the 2020–2023-only sensitivity analysis.
+Sample 1068 is flagged because the source aggregate excluded its nondetect;
+do not alter the manuscript dataset or assume zero-fill reconstructs that mean.
+
+```{r optional-2024}
+if (isTRUE(params$include_2024)) {
+  stopifnot(params$qpcr_2024_order %in% c("alternating","paired"),
+    isTRUE(params$dsdna_2024_order_verified))
+  qpaths <- file.path(lab_dir, c(
+    "20250312_rh1033-rh1048.csv","202250314_rh1053-rh1069.csv"))
+  dpaths <- file.path(lab_dir, c(
+    "Quant-it_20250327_A.xlsx","Quant-it_20250327_B.xlsx"))
+  # The second workbook was also supplied under the identical duplicate filename.
+  if (!file.exists(dpaths[2])) {
+    alt <- file.path(lab_dir, "Quant-it_20250327_B(2).xlsx")
+    if (file.exists(alt)) dpaths[2] <- alt
+  }
+  stopifnot(all(file.exists(c(qpaths,dpaths))))
+  paths <- c(paths,qpaths,dpaths)
+  q24 <- purrr::map_dfr(qpaths, function(f) {
+    raw24 <- readr::read_csv(f, show_col_types=FALSE,
+      col_types=readr::cols(.default=readr::col_character())) %>%
+      janitor::clean_names()
+    sq_col <- which(gsub("_", "", names(raw24)) == "sqmasterfgul")
+    stopifnot(length(sq_col)==1L)
+    names(raw24)[sq_col] <- "sq_master_fg_ul"
+    raw24 %>% transmute(sample, cq=readr::parse_double(cq),
+      sq_fg_ul=readr::parse_double(sq_master_fg_ul),
+      source_file=basename(f))
+  }) %>% group_by(sample, source_file) %>%
+    mutate(well_row=row_number()) %>% ungroup()
+  stopifnot(all(is.na(q24$cq)==is.na(q24$sq_fg_ul)),
+    all((q24 %>% count(sample))$n==4L), n_distinct(q24$sample)==24L)
+  qs <- q24 %>% group_by(sample,source_file) %>%
+    summarise(mean_sq_source=mean(sq_fg_ul,na.rm=TRUE),
+      any_nd=any(is.na(sq_fg_ul)),.groups="drop")
+  ds <- purrr::map_dfr(dpaths, function(f) {
+    # P = sample label, S = concentration, T = archived pair mean.
+    x <- readxl::read_excel(f,sheet="Sheet1",range="P3:T90",
+      col_names=FALSE,col_types="text")
+    d1 <- suppressWarnings(as.numeric(x[[4]]))
+    pm <- suppressWarnings(as.numeric(x[[5]]))
+    j <- which(is.finite(pm) & pm>0 & seq_len(nrow(x))<nrow(x))
+    tibble(dna_file=basename(f),dna_row=j+2L,
+      label_1=x[[1]][j],label_2=x[[1]][j+1L],
+      dna1=d1[j],dna2=d1[j+1L],mean_dna_source=pm[j]) %>%
+      filter(dna1>0,dna2>0, close_num(mean_dna_source,(dna1+dna2)/2))
+  })
+  # Match manuscript reference quantities independently. Never use rounded
+  # or inferred sample labels from the corrupted Quant-iT ID cells.
+  p24 <- measured %>% filter(year==2024L)
+  links24 <- purrr::map_dfr(seq_len(nrow(p24)), function(i) {
+    x <- p24[i,]
+    a <- qs %>% filter(close_num(mean_sq_source,x$mean_sq_fg))
+    b <- ds %>% filter(close_num(mean_dna_source,x$total_dna_ng))
+    if(nrow(a)!=1L || nrow(b)!=1L) return(tibble(
+      profile_id=x$profile_id,n_matches=0L,lab_key=NA_character_,
+      candidates=NA_character_,pre_exclusion="No unique 2024 SQ/dsDNA match"))
+    bind_cols(tibble(profile_id=x$profile_id,n_matches=1L,
+      lab_key=paste(2024,a$sample,"2024 plate",sep="|"),
+      candidates=a$sample,pre_exclusion=if(a$any_nd)
+        "2024 source mean omitted a nondetect" else NA_character_),a,b)
+  })
+  stopifnot(!anyDuplicated(na.omit(links24$lab_key)),
+    !anyDuplicated(na.omit(paste(links24$dna_file[links24$n_matches==1L],
+      links24$dna_row[links24$n_matches==1L]))))
+  stopifnot(sum(links24$n_matches==1L)==24L,
+    sum(links24$pre_exclusion=="2024 source mean omitted a nondetect", na.rm=TRUE)==1L)
+  save_table(links24,"qpcr_2024_crosswalk.csv")
+  valid24 <- links24 %>% filter(n_matches==1L,is.na(pre_exclusion))
+  order <- if(params$qpcr_2024_order=="alternating") c(1L,2L,1L,2L) else c(1L,1L,2L,2L)
+  extra_wells <- q24 %>% inner_join(valid24 %>% select(
+    sample,lab_key,dna1,dna2),by="sample") %>%
+    transmute(year=2024L,sample,lab_site="2024 plate",lab_key,
+      extraction_id=as.character(order[well_row]),cq,
+      sq_fg_rxn=2*sq_fg_ul,
+      dna_ng_ul=if_else(extraction_id=="1",dna1,dna2),
+      source_file,source_unit="fg/uL, converted to fg/reaction")
+  wells <- bind_rows(wells,extra_wells)
+  match_audit <- bind_rows(match_audit, p24 %>%
+    left_join(links24,by="profile_id") %>%
+    mutate(lab_site="2024 plate", n_wells=if_else(n_matches==1L,4L,NA_integer_)))
+}
+if (!"pre_exclusion" %in% names(match_audit))
+  match_audit$pre_exclusion <- NA_character_
+```
+
+# 6. Verify independent extraction-level assignments
+
+Require the expected number of extraction IDs (three in 2020, two in later
+years), two qPCR reaction rows per extraction, and a single positive dsDNA
+concentration recorded consistently for both technical replicates. Retain
+mixed detected/nondetected technical pairs as recorded in the main
+descriptive analysis, using zero for the nondetected reaction. Repeat
+summaries after excluding mixed technical pairs as a sensitivity check.
+Unverified 2023 rows and 2020 concentration conflicts are excluded explicitly.
+
+```{r extraction-eligibility}
+wells <- wells %>% mutate(
+  detected=!is.na(sq_fg_rxn), sq_zero=coalesce(sq_fg_rxn,0),
+  quant_status=case_when(!detected ~ "Nondetect",
+    sq_fg_rxn < 10 ~ "Detected <10 fg",
+    sq_fg_rxn < 100 ~ "Detected 10-<100 fg",
+    TRUE ~ ">=100 fg"))
+ext <- wells %>% group_by(year,lab_key,extraction_id) %>%
+  summarise(n_wells=n(),n_dna=n_distinct(dna_ng_ul,na.rm=TRUE),
+    n_dna_present=sum(is.finite(dna_ng_ul)),dna_ng_ul=mean(dna_ng_ul,na.rm=TRUE),
+    mean_sq_fg_rxn=mean(sq_zero), n_detected=sum(detected),
+    all_wells_ge100=all(sq_zero>=100),.groups="drop")
+ext_check <- ext %>% group_by(year,lab_key) %>%
+  summarise(n_extractions=n(),
+    expected_n=if_else(first(year)==2020L,3L,2L),
+    complete_ids=all(!is.na(extraction_id)) &
+      n_extractions==expected_n & all(n_wells==2L),
+    valid_dna=all(n_dna==1L & n_dna_present==2L &
+      is.finite(dna_ng_ul) & dna_ng_ul>0),
+    .groups="drop")
+match_audit <- match_audit %>% left_join(ext_check,by=c("year","lab_key")) %>%
+  mutate(status=case_when(
+    !is.na(pre_exclusion) ~ pre_exclusion,
+    n_matches==0L ~ "No quantitative match",
+    n_matches>1L ~ "Multiple quantitative matches",
+    is.na(complete_ids) | !complete_ids ~ "Incomplete/ambiguous extraction assignments",
+    is.na(valid_dna) | !valid_dna ~ "Missing/conflicting dsDNA",
+    TRUE ~ "Eligible"))
+audit_summary <- match_audit %>% count(year,status,name="n_composites")
+save_table(match_audit,"qpcr_profile_matching_audit.csv")
+save_table(audit_summary,"qpcr_eligibility_summary.csv")
+print(audit_summary,n=Inf)
+```
+
+# 7. Extraction-level ratios and composite-level variability
+
+For each extraction, average its two master-curve starting quantities
+(zero for nondetection), and divide by the corresponding dsDNA quantity in
+the reaction:
+
+$$r_e = \frac{\overline{SQ}_{e,\;fg/reaction}}{2\,C_{e,\;ng/\mu L}}.$$
+
+For positive composite means, calculate the sample coefficient of variation
+(CV = 100 SD / arithmetic mean) of the extraction-level ratios. CV is
+undefined when every extraction ratio is zero. The corrected manuscript
+aggregate is a ratio of mean quantities; this is generally not equal to the
+arithmetic mean of the extraction ratios. Verify that the ratio of mean
+quantities is reproduced for retained profiles. Detection agreement is a
+separate endpoint: an extraction is detectable if at least one of its wells
+had detectable target DNA.
+
+```{r extraction-variability}
+eligible <- match_audit %>% filter(status=="Eligible")
+stopifnot(!anyDuplicated(eligible$lab_key))
+ratios <- ext %>% inner_join(eligible %>%
+  select(profile_id,year,lab_key,location,state,exp,rep,scn_count_rep,
+    ratio_fvfg_dnang,fv_class,reference_window,low_scn,sample,lab_site),
+  by=c("year","lab_key")) %>%
+  mutate(ratio=mean_sq_fg_rxn/(2*dna_ng_ul),
+    extraction_class=classify_fv(ratio),
+    extraction_window=in_window(ratio))
+samples <- ratios %>% group_by(profile_id,year,location,state,exp,rep,
+    sample,lab_key,scn_count_rep,ratio_fvfg_dnang,fv_class,
+    reference_window,low_scn) %>%
+  summarise(n_extractions=n(),
+    reconstructed_aggregate=mean(mean_sq_fg_rxn)/mean(2*dna_ng_ul),
+    ratio_mean=mean(ratio),ratio_sd=sd(ratio),
+    ratio_min=min(ratio),ratio_max=max(ratio),
+    all_detected=all(n_detected>0),none_detected=all(n_detected==0),
+    tech_discordance=any(n_detected==1L),
+    all_wells_ge100=all(all_wells_ge100),
+    all_same_class=all(extraction_class==first(fv_class)),
+    all_same_window=all(extraction_window==first(reference_window)),
+    spans_3=ratio_min<3 & ratio_max>=3,
+    spans_5=ratio_min<5 & ratio_max>=5,.groups="drop") %>%
+  mutate(cv_pct=if_else(ratio_mean>0,100*ratio_sd/ratio_mean,NA_real_),
+    mixed_detection=!all_detected & !none_detected,
+    focal=reference_window & low_scn)
+stopifnot(all(close_num(samples$reconstructed_aggregate,samples$ratio_fvfg_dnang)),
+  !anyDuplicated(samples$profile_id),
+  sum(samples$year<=2023L)==451L,
+  sum(samples$year==2024L)==if (isTRUE(params$include_2024)) 23L else 0L)
+save_table(ratios,"qpcr_extraction_ratios.csv")
+save_table(samples,"qpcr_composite_variability.csv")
+```
+
+# 8. Reproducibility and threshold agreement
+
+```{r summarize-variability}
+summarize_cv <- function(dat,label) {
+  bind_rows(dat %>% mutate(period=as.character(year)),
+    dat %>% mutate(period="All")) %>%
+    group_by(period) %>% summarise(analysis=label,
+      n_composites=n(),n_positive_mean=sum(!is.na(cv_pct)),
+      median_cv=med(cv_pct),q25_cv=qt(cv_pct,.25),q75_cv=qt(cv_pct,.75),
+      n_none_detected=sum(none_detected), n_all_detected=sum(all_detected),
+      n_mixed_detection=sum(mixed_detection),
+      n_tech_discordant=sum(tech_discordance),
+      n_same_class=sum(all_same_class),
+      n_same_window=sum(all_same_window),.groups="drop") %>%
+    mutate(pct_same_class=100*n_same_class/n_composites,
+      pct_same_window=100*n_same_window/n_composites)
+}
+cv_summary <- bind_rows(
+  summarize_cv(samples,"Primary complete extraction IDs"),
+  summarize_cv(filter(samples,!tech_discordance),"Concordant technical pairs"),
+  summarize_cv(filter(samples,all_wells_ge100),"All wells at least 100 fg"))
+save_table(cv_summary,"qpcr_reproducibility_summary.csv")
+print(cv_summary,n=Inf,width=Inf)
+
+summarize_boundary <- function(dat,label) {
+  panels <- list(
+    "Within 0.5 of 3"=filter(dat,abs(ratio_fvfg_dnang-3)<=.5),
+    "Within 0.5 of 5"=filter(dat,abs(ratio_fvfg_dnang-5)<=.5),
+    "Fv candidate interval"=filter(dat,reference_window),
+    "Candidate interval + low SCN"=filter(dat,focal))
+  purrr::imap_dfr(panels,function(g,name) tibble(
+    analysis=label,subset=name,n_composites=nrow(g),
+    n_spans_3=sum(g$spans_3),n_spans_5=sum(g$spans_5),
+    n_same_class=sum(g$all_same_class),
+    n_same_window=sum(g$all_same_window),
+    median_cv=med(g$cv_pct))) %>%
+    mutate(pct_spans_3=100*n_spans_3/n_composites,
+      pct_spans_5=100*n_spans_5/n_composites,
+      pct_same_window=100*n_same_window/n_composites)
+}
+boundary_summary <- bind_rows(
+  summarize_boundary(samples,"Primary complete extraction IDs"),
+  summarize_boundary(filter(samples,!tech_discordance),"Concordant technical pairs"),
+  summarize_boundary(filter(samples,all_wells_ge100),"All wells at least 100 fg"))
+save_table(boundary_summary,"qpcr_boundary_agreement.csv")
+print(boundary_summary,n=Inf,width=Inf)
+
+quant_summary <- wells %>% semi_join(eligible,by=c("year","lab_key")) %>%
+  count(year,quant_status,name="n_wells") %>%
+  group_by(year) %>% mutate(pct=100*n_wells/sum(n_wells)) %>% ungroup()
+save_table(quant_summary,"qpcr_well_quantification_summary.csv")
+print(quant_summary,n=Inf)
+```
+
+# 9. Diagnostic figures
+
+Figures describe the included composites, not uncertainty intervals for
+individual locations or an estimate of prospective misclassification rates.
+The range in the boundary figure is the observed minimum and maximum among
+extractions, not a confidence interval.
+
+```{r plots, fig.width=7.5, fig.height=5}
+p_cv <- ggplot(filter(samples,is.finite(cv_pct)),
+  aes(factor(year),cv_pct)) +
+  geom_boxplot(outlier.shape=NA, width=.55,fill="grey90") +
+  geom_jitter(width=.15,alpha=.35,size=1.25) +
+  labs(x="Year",y="Between-extraction CV (%)") +
+  theme_bw(base_size=11)
+print(p_cv)
+ggsave(file.path(out_dir,"qpcr_extraction_CV.png"),p_cv,
+  width=7.5,height=5,dpi=300)
+
+near <- samples %>% filter(ratio_fvfg_dnang>=2.5,ratio_fvfg_dnang<=5.5)
+p_boundary <- ggplot(near,aes(x=ratio_fvfg_dnang)) +
+  geom_hline(yintercept=c(3,5),linetype="dashed",colour="grey45") +
+  geom_vline(xintercept=c(3,5),linetype="dashed",colour="grey45") +
+  geom_linerange(aes(ymin=ratio_min,ymax=ratio_max,colour=focal),
+    alpha=.7,linewidth=.5) +
+  geom_point(aes(y=ratio_fvfg_dnang,colour=focal),size=1.4) +
+  scale_colour_manual(values=c("FALSE"="grey45","TRUE"="#246C8A"),
+    labels=c("FALSE"="Other profiles","TRUE"="Candidate window + low SCN"),
+    name=NULL) +
+  facet_wrap(~year) +
+  labs(x=expression("Corrected composite Fv abundance (fg "*ng^{-1}*")"),
+    y=expression("Extraction-level abundance range (fg "*ng^{-1}*")")) +
+  theme_bw(base_size=11) + theme(legend.position="bottom")
+print(p_boundary)
+ggsave(file.path(out_dir,"qpcr_boundary_ranges.png"),p_boundary,
+  width=8,height=5.5,dpi=300)
+```
+
+# 10. Provenance
+
+```{r provenance}
+save_table(tibble(file=paths,md5=unname(tools::md5sum(paths))),
+  "qpcr_input_provenance.csv")
+writeLines(capture.output(sessionInfo()),file.path(out_dir,"qpcr_sessionInfo.txt"))
+cat("Completed standalone qPCR reproducibility analysis.\nOutput: ",out_dir,"\n")
+```

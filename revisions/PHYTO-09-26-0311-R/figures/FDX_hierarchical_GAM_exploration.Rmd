@@ -1,0 +1,414 @@
+## Exploratory hierarchical FDX GAMs (not part of the frozen primary analysis)
+
+These chunks use the original expanded FDX population, without requiring
+RDX, yield or pH. The final FDX LMM retained site-year and experiment
+intercepts but omitted a zero-variance replicate intercept. The primary
+exploratory GAM comparisons use that same reduced hierarchy; a blocked
+joint-surface model assesses sensitivity to restoring the replicate term.
+
+Do not replace the primary FDX LMM or interpret the exploratory smooths
+as proof of pathogen synergy, multimodality, or biological thresholds.
+
+```{r fdx-gam-exploratory-fit}
+library(mgcv)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(ggplot2)
+library(ggtext)
+
+stopifnot(exists("df_fdx_5a"), exists("fig_dir"), exists("table_dir"))
+fdx_gam_dat <- df_fdx_5a %>%
+  mutate(
+    product = factor(product, levels = c("Base", "ILEVO", "Saltro")),
+    sds_tol = factor(sds_tol, levels = c("r", "s")),
+    siteyear = factor(siteyear),
+    exp_siteyear = factor(exp_siteyear),
+    rep_exp_siteyear = factor(rep_exp_siteyear),
+    log10_fv = log10(ratio_fvfg_dnang + 0.001),
+    log10_scn = log10(scn_count_rep + 1),
+    log1p_fdx = log1p(fdx)
+  ) %>%
+  droplevels()
+
+stopifnot(
+  nrow(fdx_gam_dat) == 1885L,
+  n_distinct(fdx_gam_dat$siteyear) == 70L,
+  n_distinct(fdx_gam_dat$exp_siteyear) == 95L,
+  n_distinct(fdx_gam_dat$rep_exp_siteyear) == 392L,
+  all(is.finite(fdx_gam_dat$log10_fv)),
+  all(is.finite(fdx_gam_dat$log10_scn)),
+  all(is.finite(fdx_gam_dat$log1p_fdx)),
+  !anyNA(fdx_gam_dat[c("product", "sds_tol", "siteyear",
+                      "exp_siteyear", "rep_exp_siteyear")])
+)
+
+print(fdx_gam_dat %>% count(product, sds_tol))
+
+# Use the same fixed product and cultivar-resistance main effects
+# as in the primary FDX LMM. All four models use precisely the same rows.
+fdx_gam_forms <- list(
+  linear = log1p_fdx ~ product + sds_tol +
+    log10_fv + log10_scn +
+    s(siteyear, bs = "re") + s(exp_siteyear, bs = "re"),
+
+  additive = log1p_fdx ~ product + sds_tol +
+    s(log10_fv, bs = "cr", k = 5) +
+    s(log10_scn, bs = "cr", k = 5) +
+    s(siteyear, bs = "re") + s(exp_siteyear, bs = "re"),
+
+  joint = log1p_fdx ~ product + sds_tol +
+    te(log10_fv, log10_scn, bs = c("cr", "cr"), k = c(5, 5)) +
+    s(siteyear, bs = "re") + s(exp_siteyear, bs = "re"),
+
+  product_joint = log1p_fdx ~ product + sds_tol +
+    te(log10_fv, log10_scn, by = product,
+       bs = c("cr", "cr"), k = c(5, 5)) +
+    s(siteyear, bs = "re") + s(exp_siteyear, bs = "re")
+)
+
+# This is a separate exploratory analysis. No primary model is overwritten.
+fdx_gam_fits <- list()
+for (nm in names(fdx_gam_forms)) {
+  message("Fitting exploratory FDX GAM: ", nm)
+  fdx_gam_fits[[nm]] <- mgcv::gam(
+    fdx_gam_forms[[nm]], data = fdx_gam_dat,
+    family = gaussian(), method = "REML", na.action = na.fail
+  )
+}
+
+# Sensitivity check: explicitly restore experimental blocking to the
+# common joint-surface model. This tests the earlier FDX LMM decision
+# to omit a zero-variance block component under the nonlinear specification.
+message("Fitting blocked FDX joint GAM")
+fdx_gam_fits$joint_blocked <- mgcv::gam(
+  log1p_fdx ~ product + sds_tol +
+    te(log10_fv, log10_scn, bs = c("cr", "cr"), k = c(5, 5)) +
+    s(siteyear, bs = "re") + s(exp_siteyear, bs = "re") +
+    s(rep_exp_siteyear, bs = "re"),
+  data = fdx_gam_dat, family = gaussian(),
+  method = "REML", na.action = na.fail
+)
+
+# Keep distinct outputs and a separate checkpoint. Do not overwrite REV1.
+fdx_gam_dir <- file.path(table_dir, "fdx_gam_exploration")
+dir.create(fdx_gam_dir, recursive = TRUE, showWarnings = FALSE)
+saveRDS(fdx_gam_fits, file.path(fdx_gam_dir, "FDX_GAM_fits.rds"))
+```
+
+```{r fdx-gam-exploratory-diagnostics}
+# AIC is a descriptive model-comparison criterion here, not a formal
+# test of bimodality or pathogen interactions. All responses and rows match.
+fdx_gam_registry <- bind_rows(lapply(names(fdx_gam_fits), function(nm) {
+  fit <- fdx_gam_fits[[nm]]
+  ss <- summary(fit)
+  tibble(
+    model = nm, nobs = nobs(fit),
+    AIC = AIC(fit), edf_total = sum(fit$edf),
+    adjusted_r2 = ss$r.sq, deviance_explained = ss$dev.expl,
+    residual_SD = sqrt(ss$scale),
+    converged = isTRUE(fit$converged),
+    outer_convergence = paste(fit$outer.info$conv, collapse = "; ")
+  )
+})) %>%
+  mutate(delta_AIC = AIC - min(AIC)) %>%
+  arrange(AIC)
+
+print(fdx_gam_registry, n = Inf, width = Inf)
+stopifnot(all(fdx_gam_registry$nobs == 1885L))
+if (any(!fdx_gam_registry$converged)) {
+  warning("One or more FDX GAMs did not converge. Inspect before interpreting.")
+}
+
+fdx_gam_smooths <- bind_rows(lapply(names(fdx_gam_fits), function(nm) {
+  st <- as.data.frame(summary(fdx_gam_fits[[nm]])$s.table)
+  tibble::rownames_to_column(st, "term") %>%
+    as_tibble() %>% mutate(model = nm, .before = 1)
+}))
+print(fdx_gam_smooths, n = Inf, width = Inf)
+
+# Smooth basis checks (random-effect terms typically return NA).
+set.seed(20261228)
+fdx_gam_kcheck <- bind_rows(lapply(names(fdx_gam_fits), function(nm) {
+  fit <- fdx_gam_fits[[nm]]
+  kc <- as.data.frame(mgcv::k.check(fit, n.rep = 400))
+  if (!nrow(kc)) return(tibble())
+  tibble::rownames_to_column(kc, "term") %>%
+    as_tibble() %>% mutate(model = nm, .before = 1)
+}))
+print(fdx_gam_kcheck, n = Inf, width = Inf)
+
+# Report the fitted variance components, including the restored block term.
+fdx_gam_vcomp <- bind_rows(lapply(names(fdx_gam_fits), function(nm) {
+  fit <- fdx_gam_fits[[nm]]
+  cat("\nVariance components:", nm, "\n")
+  vc <- tryCatch(mgcv::gam.vcomp(fit), error = function(e) {
+    warning(conditionMessage(e)); NULL
+  })
+  if (is.null(vc)) return(tibble())
+  if (is.matrix(vc)) {
+    tibble::rownames_to_column(as.data.frame(vc), "term") %>%
+      as_tibble() %>% mutate(model = nm, .before = 1)
+  } else {
+    tibble(model = nm, term = names(vc), std.dev = as.numeric(vc))
+  }
+}))
+
+write_csv(fdx_gam_registry, file.path(fdx_gam_dir, "01_model_comparison.csv"))
+write_csv(fdx_gam_smooths, file.path(fdx_gam_dir, "02_smooth_terms.csv"))
+write_csv(fdx_gam_kcheck, file.path(fdx_gam_dir, "03_basis_checks.csv"))
+write_csv(fdx_gam_vcomp, file.path(fdx_gam_dir, "04_variance_components.csv"))
+
+# Visual diagnostics: the two biologically relevant joint-surface models.
+# k.check P-values are stochastic diagnostics, not biological tests.
+old_par_fdx <- par(mfrow = c(2, 2))
+mgcv::gam.check(fdx_gam_fits$joint)
+par(old_par_fdx)
+old_par_fdx <- par(mfrow = c(2, 2))
+mgcv::gam.check(fdx_gam_fits$product_joint)
+par(old_par_fdx)
+
+# Use the printed diagnostics to decide whether a larger basis or
+# product-specific blocked sensitivity model is justified.
+```
+
+```{r fdx-gam-exploratory-supported-surfaces, fig.width=8.8, fig.height=9.0, dpi=200}
+# Exploratory visualization on the full joint pathogen space.
+# This is absolute predicted FDX, NOT a treatment-minus-CB contrast.
+# Support is therefore assessed within each treatment × resistance panel;
+# matched CB-treatment pairs are not required for this absolute response.
+#
+# Match the Fig. 4 display scales; model predictions use log10(Fv+.001)
+# and log10(SCN+1), not these display transformations.
+
+fv_display_fd <- function(x) log10(1 + x)
+scn_display_fd <- function(x) log10(1 + x / 100)
+
+n_grid_fd <- 85L
+x_fd <- seq(0, fv_display_fd(max(fdx_gam_dat$ratio_fvfg_dnang)),
+            length.out = n_grid_fd)
+y_fd <- seq(0, scn_display_fd(max(fdx_gam_dat$scn_count_rep)),
+            length.out = n_grid_fd)
+
+grid_fd <- expand_grid(
+  product = c("Base", "ILEVO", "Saltro"), sds_tol = c("r", "s"),
+  x = x_fd, y = y_fd
+) %>%
+  mutate(fv = 10^x - 1, scn = 100 * (10^y - 1),
+         log10_fv = log10(fv + 0.001),
+         log10_scn = log10(scn + 1))
+
+# Count independent site-years in local neighborhoods. As in Fig. 5,
+# the distances are measured on the actual model predictor scales.
+# Additionally keep nondetections separate from positive observations.
+support_fd <- bind_rows(lapply(split(grid_fd,
+  interaction(grid_fd$product, grid_fd$sds_tol, drop = TRUE)), function(g) {
+  s <- fdx_gam_dat %>%
+    filter(as.character(product) == g$product[1],
+           as.character(sds_tol) == g$sds_tol[1]) %>%
+    distinct(siteyear, ratio_fvfg_dnang, scn_count_rep, log10_fv, log10_scn)
+
+  g$n_local_siteyears <- vapply(seq_len(nrow(g)), function(i) {
+    ix <- abs(s$log10_fv - g$log10_fv[i]) <= log10(1.5) &
+      abs(s$log10_scn - g$log10_scn[i]) <= log10(2) &
+      (s$ratio_fvfg_dnang == 0) == (g$fv[i] == 0) &
+      (s$scn_count_rep == 0) == (g$scn[i] == 0)
+    n_distinct(s$siteyear[ix])
+  }, integer(1))
+
+  g %>% mutate(supported = n_local_siteyears >= 3L)
+}))
+
+# Population-level fixed/smooth prediction, excluding all random effects.
+# Only predict at locally supported grid points. No clipping of negative
+# back-transformed predictions: they are flagged as a model diagnostic.
+predict_fdx_surface <- function(fit, label) {
+  mf <- model.frame(fit)
+  g <- filter(support_fd, supported)
+  nd <- g %>% mutate(
+    product = factor(product, levels = levels(mf$product)),
+    sds_tol = factor(sds_tol, levels = levels(mf$sds_tol)),
+    siteyear = mf$siteyear[1],
+    exp_siteyear = mf$exp_siteyear[1]
+  )
+  re_terms <- c("s(siteyear)", "s(exp_siteyear)")
+  if ("rep_exp_siteyear" %in% names(mf)) {
+    nd$rep_exp_siteyear <- mf$rep_exp_siteyear[1]
+    re_terms <- c(re_terms, "s(rep_exp_siteyear)")
+  }
+
+  p <- predict(fit, newdata = nd, type = "link", se.fit = TRUE,
+               exclude = re_terms, unconditional = TRUE,
+               block.size = 1000)
+  est <- g %>% mutate(
+    eta = as.numeric(p$fit),
+    SE = as.numeric(p$se.fit),
+    predicted_FDX = expm1(eta),
+    lower_CL = expm1(eta - qnorm(0.975) * SE),
+    upper_CL = expm1(eta + qnorm(0.975) * SE)
+  )
+
+  # Keep unsupported tiles gray when plotting.
+  support_fd %>%
+    left_join(select(est, product, sds_tol, x, y, eta, SE, predicted_FDX,
+                     lower_CL, upper_CL),
+              by = c("product", "sds_tol", "x", "y")) %>%
+    mutate(model = label)
+}
+
+# Compare all four biological specifications on identical joint support;
+# include the blocked model for sensitivity, not automatic model selection.
+fdx_surface_predictions <- bind_rows(lapply(names(fdx_gam_fits), function(nm) {
+  message("Predicting supported FDX surface: ", nm)
+  predict_fdx_surface(fdx_gam_fits[[nm]], nm)
+}))
+
+fdx_surface_audit <- fdx_surface_predictions %>%
+  group_by(model, product, sds_tol) %>%
+  summarise(
+    n_grid_supported = sum(supported),
+    min_FDX = min(predicted_FDX[supported]),
+    max_FDX = max(predicted_FDX[supported]),
+    n_negative = sum(predicted_FDX[supported] < 0),
+    .groups = "drop"
+  )
+print(fdx_surface_audit, n = Inf, width = Inf)
+
+write_csv(fdx_surface_predictions,
+          file.path(fdx_gam_dir, "05_supported_FDX_surfaces.csv"))
+write_csv(fdx_surface_audit,
+          file.path(fdx_gam_dir, "06_surface_audit.csv"))
+
+# Visualize candidate surfaces using a common color range.
+# A pseudo-log color transformation exposes smaller FDX values without
+# hiding negative predictions, should any occur.
+trt_fd <- c("Commercial base (CB)",
+            "<span style='color:#2F7B52'>CB + fluopyram</span>",
+            "<span style='color:#265D9B'>CB + pydiflumetofen</span>")
+res_fd <- c("Partially resistant (R)", "Susceptible (S)")
+panel_labels_fd <- function(d) {
+  d %>% mutate(
+    trt_label = factor(product, c("Base", "ILEVO", "Saltro"), trt_fd),
+    resistance = factor(sds_tol, c("r", "s"), res_fd)
+  )
+}
+obs_fd <- panel_labels_fd(fdx_gam_dat) %>%
+  mutate(x = fv_display_fd(ratio_fvfg_dnang), y = scn_display_fd(scn_count_rep))
+nn_fd <- obs_fd %>% count(trt_label, resistance) %>%
+  mutate(x = max(x_fd), y = max(y_fd), label = paste0("(", n, " plots)"))
+
+fdx_display_lims <- range(c(0, fdx_surface_predictions$predicted_FDX), na.rm = TRUE)
+if (any(fdx_surface_audit$n_negative > 0L)) {
+  warning("Negative predicted FDX values occur. Inspect before reporting.")
+}
+
+plot_fdx_gam_surface <- function(nm) {
+  pdat <- fdx_surface_predictions %>%
+    filter(model == nm) %>% panel_labels_fd()
+  ggplot(pdat, aes(x = x, y = y)) +
+    geom_raster(aes(fill = predicted_FDX)) +
+    geom_point(data = obs_fd, aes(x = x, y = y),
+               inherit.aes = FALSE, alpha = 0.24, colour = "#333333",
+               size = 0.6, show.legend = FALSE) +
+    geom_label(data = nn_fd, aes(x = x, y = y, label = label),
+               inherit.aes = FALSE, size = 2.8, hjust = 1, vjust = 1,
+               fill = "white", linewidth = 0, label.padding = grid::unit(0.08, "lines")) +
+    facet_grid(trt_label ~ resistance) +
+    scale_fill_gradientn(
+      name = "Back-transformed predicted FDX",
+      colours = c("#FFF9E7", "#F8CA80", "#DB7945", "#8B2635"),
+      limits = fdx_display_lims, trans = scales::pseudo_log_trans(sigma = 2),
+      na.value = "#EEEEEE",
+      guide = guide_colourbar(direction = "horizontal", title.position = "top",
+                              title.hjust = 0.5,
+                              barwidth = grid::unit(10, "cm"),
+                              barheight = grid::unit(0.35, "cm"))
+    ) +
+    scale_x_continuous(breaks = fv_display_fd(c(0, 1, 3, 5, 10, 30)),
+                       labels = c("0", "1", "3", "5", "10", "30")) +
+    scale_y_continuous(breaks = scn_display_fd(c(0, 100, 500, 2000, 10000, 20000)),
+                       labels = c("0", "100", "500", "2,000", "10,000", "20,000")) +
+    coord_cartesian(xlim = range(x_fd) + c(-0.02, 0.02),
+                    ylim = range(y_fd) + c(-0.02, 0.025), expand = FALSE) +
+    labs(
+      x = expression(bolditalic("Fusarium virguliforme") ~
+          bold("DNA abundance (fg ng")^bold("-1") * bold(" total eDNA)")),
+      y = expression(bold("SCN density (eggs + J2 per 100 cm")^bold("3") * bold(" soil)")),
+      title = paste("Exploratory FDX GAM:", nm),
+      caption = paste0("Gray: fewer than three local supporting site-years. Dots: observed plot profiles.\n",
+                       "Population-level predictions on the back-transformed log scale; ",
+                       "axes log-scaled for display.")
+    ) +
+    theme_bw(base_size = 11) +
+    theme(
+      panel.grid = element_blank(),
+      panel.border = element_rect(colour = "#BFBFBF", fill = NA, linewidth = 0.45),
+      panel.spacing = grid::unit(0.4, "cm"),
+      strip.background = element_blank(),
+      strip.text.x = element_text(face = "bold", size = 11),
+      strip.text.y.right = ggtext::element_markdown(angle = -90, face = "bold", size = 10.5),
+      axis.text = element_text(size = 9, colour = "black"),
+      axis.ticks = element_blank(),
+      axis.title = element_text(face = "bold", size = 11),
+      legend.position = "bottom",
+      legend.background = element_rect(fill = "white", colour = NA),
+      legend.key = element_rect(fill = "white", colour = NA),
+      plot.caption = element_text(size = 8.5, hjust = 0.5)
+    )
+}
+
+# Print the two main joint models and the blocked sensitivity surface.
+# Save the linear/additive surfaces too, to compare shapes without refitting.
+fdx_gam_surface_plots <- lapply(names(fdx_gam_fits), plot_fdx_gam_surface)
+names(fdx_gam_surface_plots) <- names(fdx_gam_fits)
+print(fdx_gam_surface_plots$joint)
+print(fdx_gam_surface_plots$product_joint)
+print(fdx_gam_surface_plots$joint_blocked)
+
+fdx_fig_dir <- file.path(fig_dir, "fdx_gam_exploration")
+dir.create(fdx_fig_dir, recursive = TRUE, showWarnings = FALSE)
+for (nm in names(fdx_gam_surface_plots)) {
+  ggsave(file.path(fdx_fig_dir, paste0("FDX_GAM_", nm, ".png")),
+         fdx_gam_surface_plots[[nm]], width = 8.8, height = 9,
+         dpi = 300, bg = "white")
+}
+```
+
+## Optional follow-up (run only after inspecting diagnostics)
+
+If the joint smooth has inadequate basis dimensions, refit the same
+model with marginal dimensions 7. If the product-specific surface is
+supported by the initial comparison and diagnostics, repeat that model
+with the replicate random effect. Do not add these fits to the primary
+registry or manuscript until their results are examined.
+
+```{r fdx-gam-optional-sensitivity, eval=FALSE}
+# Refitting with a larger basis (same population and random effects).
+fdx_gam_joint_k7 <- mgcv::gam(
+  log1p_fdx ~ product + sds_tol +
+    te(log10_fv, log10_scn, bs = c("cr", "cr"), k = c(7, 7)) +
+    s(siteyear, bs = "re") + s(exp_siteyear, bs = "re"),
+  data = fdx_gam_dat, family = gaussian(),
+  method = "REML", na.action = na.fail
+)
+
+fdx_gam_product_blocked <- mgcv::gam(
+  log1p_fdx ~ product + sds_tol +
+    te(log10_fv, log10_scn, by = product,
+       bs = c("cr", "cr"), k = c(5, 5)) +
+    s(siteyear, bs = "re") + s(exp_siteyear, bs = "re") +
+    s(rep_exp_siteyear, bs = "re"),
+  data = fdx_gam_dat, family = gaussian(),
+  method = "REML", na.action = na.fail
+)
+
+AIC(fdx_gam_fits$joint, fdx_gam_joint_k7)
+AIC(fdx_gam_fits$product_joint, fdx_gam_product_blocked)
+mgcv::gam.check(fdx_gam_joint_k7)
+mgcv::gam.check(fdx_gam_product_blocked)
+mgcv::gam.vcomp(fdx_gam_product_blocked)
+
+saveRDS(list(joint_k7 = fdx_gam_joint_k7,
+             product_blocked = fdx_gam_product_blocked),
+        file.path(fdx_gam_dir, "FDX_GAM_optional_sensitivity.rds"))
+```

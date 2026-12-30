@@ -1,0 +1,225 @@
+```{r figure-4-gam-profiles, fig.width=8.8, fig.height=6.85, dpi=300}
+library(dplyr)
+library(readr)
+library(ggplot2)
+library(ggtext)
+
+# Frozen blocked GAM predictions (no model refitting).
+fig4_source <- file.path(table_dir, "continuous_blocked_profiles.csv")
+stopifnot(file.exists(fig4_source))
+break_even_4 <- 32 / 0.43
+
+# Display transformations ONLY; the fitted GAM is unchanged.
+fv_display_4  <- function(x) log10(1 + x)
+scn_display_4 <- function(x) log10(1 + x / 100)
+
+trt_labels_4 <- c(
+  "<span style='color:#2F7B52'>CB + fluopyram</span>",
+  "<span style='color:#265D9B'>CB + pydiflumetofen</span>"
+)
+res_labels_4 <- c("Partially resistant (R)", "Susceptible (S)")
+
+ci_levels_4 <- c(
+  "Lower CL \u2264 0",
+  "0 < lower CL \u2264 break-even",
+  "Lower CL > break-even",
+  "Candidate decision window"
+)
+
+df_fig4 <- read_csv(fig4_source, show_col_types = FALSE) %>%
+  mutate(
+    product_label = factor(treatment, c("ILEVO", "Saltro"), trt_labels_4),
+    resistance = factor(sds_tol, c("r", "s"), res_labels_4),
+    x = fv_display_4(ratio_fvfg_dnang),
+    y = scn_display_4(scn_count_rep),
+    ci_status = factor(case_when(
+      lower_CL > break_even_4 ~ ci_levels_4[3],
+      lower_CL > 0            ~ ci_levels_4[2],
+      TRUE                    ~ ci_levels_4[1]
+    ), levels = ci_levels_4),
+    in_window = ratio_fvfg_dnang >= 3 & ratio_fvfg_dnang < 5 &
+      scn_count_rep > 0 & scn_count_rep < 2000
+  ) %>%
+  arrange(ci_status)
+
+# Verify the frozen analysis and the economic classification.
+stopifnot(
+  nrow(df_fig4) == 1625L,
+  !anyNA(df_fig4[c("product_label", "resistance", "yield_gain", "lower_CL", "x", "y")]),
+  sum(df_fig4$lower_CL > 0) == 341L,
+  sum(df_fig4$lower_CL > break_even_4) == 53L,
+  sum(df_fig4$lower_CL > break_even_4 & df_fig4$in_window) == 18L,
+  all(df_fig4$treatment[df_fig4$lower_CL > break_even_4] == "Saltro"),
+  all(df_fig4$sds_tol[df_fig4$lower_CL > break_even_4] == "s")
+)
+
+# Plotting annotations: unique prediction-profile counts per panel.
+df_fig4_n <- df_fig4 %>%
+  count(product_label, resistance, name = "n") %>%
+  mutate(x = fv_display_4(34) - 0.035,
+         y = scn_display_4(22000) - 0.04)
+
+# The small gap above SCN = 0 is for display; it excludes no supported
+# positive-SCN profile. Actual candidate membership uses in_window above.
+stopifnot(min(df_fig4$y[df_fig4$scn_count_rep > 0]) > 0.022)
+df_fig4_window <- tibble(
+  xmin = fv_display_4(3), xmax = fv_display_4(5),
+  ymin = 0.022, ymax = scn_display_4(2000)
+)
+
+# A legend-only square outside all panels supplies the candidate-window key.
+# It is NOT a prediction profile and is excluded from all counts and audits.
+df_fig4_key <- tibble(
+  product_label = factor(trt_labels_4[1], trt_labels_4),
+  resistance = factor(res_labels_4[1], res_labels_4),
+  x = -10, y = -10,
+  yield_gain = NA_real_,
+  ci_status = factor(ci_levels_4[4], levels = ci_levels_4)
+)
+df_fig4_plot <- bind_rows(df_fig4, df_fig4_key)
+
+fv_ticks_4 <- c(0, 1, 3, 5, 10, 30)
+scn_ticks_4 <- c(0, 100, 500, 2000, 10000, 20000)
+fill_stops_4 <- c(-160, -80, 0, break_even_4, 150, 280)
+stopifnot(all(df_fig4$yield_gain >= -160 & df_fig4$yield_gain <= 280))
+
+p_fig4 <- ggplot() +
+  geom_rect(
+    data = df_fig4_window,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    fill = "#FAEEDB", colour = "#A47C39",
+    linewidth = 0.4, linetype = "dashed", show.legend = FALSE
+  ) +
+  geom_point(
+    data = df_fig4_plot,
+    aes(x = x, y = y, fill = yield_gain,
+        shape = ci_status, colour = ci_status, size = ci_status),
+    stroke = 0.4, alpha = 0.96
+  ) +
+  geom_text(
+    data = df_fig4_n,
+    aes(x = x, y = y, label = paste0("(", n, ")")),
+    size = 3, hjust = 1, vjust = 1, colour = "#333333",
+    show.legend = FALSE
+  ) +
+  facet_grid(product_label ~ resistance) +
+  scale_x_continuous(
+    breaks = fv_display_4(fv_ticks_4), labels = fv_ticks_4
+  ) +
+  scale_y_continuous(
+    breaks = scn_display_4(scn_ticks_4),
+    labels = formatC(scn_ticks_4, format = "d", big.mark = ",")
+  ) +
+  scale_fill_gradientn(
+    name = expression("Estimated yield gain relative to CB (kg ha"^"-1"*")"),
+    colours = c("#A1343C", "#D48B88", "#F4F3F0",
+                "#A2BDDA", "#5A91C7", "#19487F"),
+    values = scales::rescale(fill_stops_4, from = c(-160, 280)),
+    limits = c(-160, 280),
+    breaks = c(-150, -75, 0, break_even_4, 150, 280),
+    labels = c("-150", "-75", "0", "74", "150", "280"),
+    na.value = "#FAEEDB"
+  ) +
+  scale_shape_manual(
+    name = NULL, values = setNames(c(21, 24, 23, 22), ci_levels_4)
+  ) +
+  scale_colour_manual(
+    values = setNames(c("#999999", "#585858", "#222222", "#A47C39"),
+                      ci_levels_4), guide = "none"
+  ) +
+  scale_size_manual(
+    values = setNames(c(1.7, 2.2, 2.3, 2.5), ci_levels_4),
+    guide = "none"
+  ) +
+  guides(
+    fill = guide_colourbar(
+      order = 1, direction = "horizontal",
+      title.position = "top", title.hjust = 0.5,
+      barwidth = grid::unit(12, "cm"),
+      barheight = grid::unit(0.32, "cm")
+    ),
+    shape = guide_legend(
+      order = 2, nrow = 1,
+      override.aes = list(
+        fill = c("#D9D9D9", "#D9D9D9", "#D9D9D9", "#FAEEDB"),
+        colour = c("#999999", "#585858", "#222222", "#A47C39"),
+        size = c(2.5, 2.7, 2.7, 3), stroke = 0.45, alpha = 1
+      )
+    )
+  ) +
+  coord_cartesian(
+    xlim = c(-0.055, fv_display_4(34)),
+    ylim = c(-0.065, scn_display_4(22000)),
+    expand = FALSE, clip = "on"
+  ) +
+  labs(
+    x = expression(bolditalic("Fusarium virguliforme") ~
+      bold("DNA abundance (fg ng")^bold("-1") * bold(" total eDNA)")),
+    y = expression(bold("SCN density (eggs + J2 per 100 cm")^bold("3") *
+      bold(" soil)")),
+    caption = paste0(
+      "Pointwise 95% lower confidence limits; break-even = 74 kg ha<sup>-1</sup>.<br>",
+      "Counts represent unique prediction profiles; axes log-scaled for display (original-unit ticks)."
+    )
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    text = element_text(colour = "black"),
+    panel.grid.major = element_line(colour = "#E7E7E7", linewidth = 0.25),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(colour = "#BFBFBF", fill = NA, linewidth = 0.45),
+    panel.spacing = grid::unit(0.55, "cm"),
+    strip.background = element_blank(),
+    strip.text.x = element_text(face = "bold", size = 11),
+    strip.text.y.right = ggtext::element_markdown(
+      angle = -90, face = "bold", size = 11
+    ),
+    axis.ticks = element_blank(),
+    axis.text = element_text(colour = "black", size = 9),
+    axis.title.x = element_text(face = "bold", size = 11, margin = margin(t = 8)),
+    axis.title.y = element_text(face = "bold", size = 11, margin = margin(r = 10)),
+    legend.position = "bottom",
+    legend.direction = "horizontal",
+    legend.box = "vertical",
+    legend.box.just = "center",
+    legend.justification = "center",
+    legend.key = element_rect(fill = "white", colour = NA),
+    legend.background = element_rect(fill = "white", colour = NA),
+    legend.box.background = element_rect(fill = "white", colour = NA),
+    legend.key.width = grid::unit(0.38, "cm"),
+    legend.spacing.x = grid::unit(0.10, "cm"),
+    legend.spacing.y = grid::unit(0.10, "cm"),
+    legend.margin = margin(0, 0, 0, 0),
+    legend.text = element_text(size = 8.5),
+    legend.title = element_text(size = 9.5),
+    plot.caption = ggtext::element_markdown(size = 8.5, hjust = 0.5, lineheight = 1.15),
+    plot.margin = margin(8, 12, 8, 10)
+  )
+
+print(p_fig4)
+
+# Export publication files and a compact audit for the GitHub revision record.
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+ggsave(file.path(fig_dir, "Figure_4_GAM_compact.png"),
+       p_fig4, width = 8.8, height = 6.85, units = "in",
+       dpi = 600, bg = "white")
+ggsave(file.path(fig_dir, "Figure_4_GAM_compact.pdf"),
+       p_fig4, width = 8.8, height = 6.85, units = "in",
+       device = grDevices::cairo_pdf, bg = "white")
+
+fig4_audit <- df_fig4 %>%
+  group_by(treatment, sds_tol) %>%
+  summarise(
+    n_profiles = n(),
+    n_positive_CL = sum(lower_CL > 0),
+    n_profitable_CL = sum(lower_CL > break_even_4),
+    n_window = sum(in_window),
+    n_window_positive_CL = sum(in_window & lower_CL > 0),
+    n_window_profitable_CL = sum(in_window & lower_CL > break_even_4),
+    .groups = "drop"
+  )
+
+print(fig4_audit)
+write_csv(fig4_audit, file.path(fig_dir, "Figure_4_profile_audit.csv"))
+```
